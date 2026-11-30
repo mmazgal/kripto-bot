@@ -79,10 +79,93 @@ def params() -> dict:
 
 
 class AlertMsg(str):
-    """Alarm metni + kayıt numarası (👍/👎 butonları için) + tür (sessize alma için)."""
+    """Alarm metni + kayıt numarası (👍/👎 butonları için) + tür (sessize alma için) + toplu mesaj satırı."""
     event_id: int | None = None
     kind: str = ""
     item: str = ""
+    summary: str = ""   # toplu "piyasa geneli" mesajındaki tek satırlık özet
+
+
+def _copy(msg: AlertMsg, text: str) -> AlertMsg:
+    out = AlertMsg(text)
+    out.event_id, out.kind, out.item, out.summary = msg.event_id, msg.kind, msg.item, msg.summary
+    return out
+
+
+# ---------------- BTC bağlamı (altcoin alarmları) ----------------
+# 30.11 verisi (12 altcoin, 14 gün): altcoin ani hareket alarmlarının 63/67'si piyasa geneliydi (BTC de normalinin
+# ≥3 katı aynı yönde) ve 67 alarm yalnız 15 ayrı anda geldi (%87'si 3+ coinle aynı anda) → toplu mesaj.
+BTC_CALM, BTC_MOVING = 1.5, 3.0   # BTC hareketi normalin bu katından azsa "coine özgü", bu kadar ve üstüyse "piyasa geneli"
+BUNDLE_MIN = 3                    # aynı kontrolde aynı yönde bu kadar ani hareket alarmı → tek toplu mesaj
+_btc_cache: tuple[float, dict | None] = (0.0, None)
+SCALE_TR = {"15": "15 dk", "1h": "1 saat", "2h": "2 saat"}
+
+
+def btc_metrics() -> dict | None:
+    """BTC'nin anlık ölçümleri (bir alarm turu boyunca 4 dk önbellek)."""
+    global _btc_cache
+    if time.time() - _btc_cache[0] < 240:
+        return _btc_cache[1]
+    try:
+        df5, _ = get_klines("BTCUSDT", "5m", 300)
+        m = _live_metrics("BTC", df5, False, lambda: get_klines("BTCUSDT", "15m", 1000)[0])
+    except Exception as ex:  # noqa: BLE001
+        log.warning("BTC bağlamı alınamadı: %s", ex)
+        m = None
+    _btc_cache = (time.time(), m)
+    return m
+
+
+def btc_context(m: dict, typ: str) -> str:
+    """Altcoin alarmı için BTC satırı: aynı ölçekte BTC ne yaptı, hareket piyasa geneli mi coine özgü mü."""
+    b = btc_metrics()
+    if not b:
+        return ""
+    if typ == "fast":
+        sc = "1h" if abs(_g(m, "z1h")) / K1H >= abs(_g(m, "z15")) / K15 else "15"
+    else:
+        sc = "15" if typ == "volume" else "2h"
+    az, bz, bch = _g(m, "z" + sc), _g(b, "z" + sc), _g(b, "ch" + sc)
+    if abs(bz) < BTC_CALM:
+        desc = "BTC sakin → hareket <b>coine özgü</b>"
+    elif np.sign(bz) == np.sign(az) and abs(bz) >= BTC_MOVING:
+        desc = "<b>piyasa geneli</b> hareket (BTC ile birlikte)"
+    elif np.sign(bz) == np.sign(az):
+        desc = "BTC aynı yönde ama daha zayıf"
+    else:
+        desc = "BTC ters yönde → coine özgü"
+    return f"\n₿ BTC aynı {SCALE_TR[sc]}: {bch:+.2f}% (normalin {abs(bz):.1f} katı) · {desc}"
+
+
+def bundle(msgs: list) -> list:
+    """Aynı turda aynı yönde BUNDLE_MIN+ ani hareket alarmı (kripto) → tek 'piyasa geneli' mesajı.
+    Her coin yine ayrı kaydedilmiştir (öğrenme); oy butonu ilk kayda (varsa BTC'ninkine) bağlanır."""
+    groups: dict[str, list] = {}
+    for m in msgs:
+        if getattr(m, "kind", "") in ("drop", "pump") and not str(getattr(m, "item", "")).startswith("BIST:"):
+            groups.setdefault(m.kind, []).append(m)
+    used, out = set(), []
+    for kind, ms in groups.items():
+        if len(ms) < BUNDLE_MIN:
+            continue
+        ms.sort(key=lambda x: (x.item != "BTC", x.item))
+        down = kind == "drop"
+        b = btc_metrics()
+        lines = [f"<b>{'🌊🔻 PİYASA GENELİ ANİ DÜŞÜŞ' if down else '🌊🟢 PİYASA GENELİ ANİ YÜKSELİŞ'}</b> — "
+                 f"{len(ms)} coin birlikte"]
+        if b:
+            lines.append(f"₿ BTC: 15 dk {b['ch15']:+.2f}% · 1 saat {b['ch1h']:+.2f}% "
+                         f"(normalin {max(abs(b['z15']), abs(b['z1h'])):.1f} katı)")
+        lines += [f"• {x.summary}" for x in ms]
+        note = _fast_note()
+        if note:
+            lines.append(note.strip())
+        lines.append("👉 /piyasa · tek tek: " + " ".join(f"/analiz {x.item.lower()}" for x in ms[:3]))
+        msg = AlertMsg("\n".join(lines))
+        msg.event_id, msg.kind, msg.item = ms[0].event_id, kind, "PIYASA"
+        out.append(msg)
+        used.update(id(x) for x in ms)
+    return out + [m for m in msgs if id(m) not in used]
 
 
 def _fast_note() -> str:
@@ -375,6 +458,8 @@ def check_symbol(item: str, report: bool = False) -> list[str]:
                 f"{title} — {head}\n15 dk: {m['ch15']:+.2f}% (normalin {abs(m['z15']):.0f} katı) · "
                 f"1 saat: {m['ch1h']:+.2f}% (normalin {abs(m['z1h']):.0f} katı) · gün: {day_ch:+.2f}%\n"
                 f"Hacim: normalin {m['vol_x']:.1f} katı" + _fast_note() + f"\n👉 {cmd}", item, kind, m, day_ch))
+            msgs[-1].summary = (f"{label} {fmt_price(m['price'])} · 15 dk {m['ch15']:+.2f}% · 1 saat {m['ch1h']:+.2f}% "
+                                f"(normalin {max(abs(m['z15']), abs(m['z1h'])):.0f} katı)")
     # Hacim: testte yönü tahmin etmedi (~%50) ama sonrasında hareketin sertleştiğini gösterdi.
     if "volume" in sig and _due(code, "volume", COOLDOWN_FAST):
         msgs.append(_alert(
@@ -408,6 +493,11 @@ def check_symbol(item: str, report: bool = False) -> list[str]:
             f"❗ Geçersizlik: fiyat {fmt_price(ext)} {'altına inerse' if dip else 'üstüne çıkarsa'} dönüş bozulur."
             + _levels_line(daily, m["price"]) +
             f"\n<i>{REV_HIST}</i>\n👉 {cmd}", item, sig["rev"], m, day_ch))
+    if msgs and not is_bist and code != "BTC":  # altcoin: BTC aynı anda ne yaptı
+        typ_of = {"drop": "fast", "pump": "fast", "volume": "volume", "trend_up": "trend", "trend_down": "trend",
+                  "rev_up": "rev", "rev_down": "rev"}
+        msgs = [_copy(x, x.replace("\n👉", btc_context(m, typ_of[x.kind]) + "\n👉", 1)) if x.kind in typ_of else x
+                for x in msgs]
     if not msgs:  # eşiğe yaklaşan ama alarm olmayan olay: öğrenme için kaydet
         import learn
         learn.maybe_log_candidate(item, m, day_ch)

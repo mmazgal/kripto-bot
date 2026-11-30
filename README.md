@@ -116,6 +116,15 @@ Hisseler kodla ya da şirket adıyla bulunur (`aselsan` → `ASELS`).
 | 🎯 Fiyat hedefi | `/hedef` ile kurulan seviye kırıldığında | Bir kez |
 
 İzlenen varlıklar: takip listesi + portföydekiler. BIST hisseleri yalnızca seans saatlerinde (hafta içi 10:00–18:10) kontrol edilir.
+
+**BTC bağlamı ve toplu mesaj (altcoinler).** Altcoin alarmlarına aynı ölçekte BTC'nin ne yaptığı eklenir:
+"₿ BTC aynı 1 saat: -1.10% (normalin 3.5 katı) · piyasa geneli hareket" — BTC normalinin ≥3 katı aynı yönde ise
+*piyasa geneli*, 1.5 katından azsa *coine özgü*, arada ise "BTC aynı yönde ama daha zayıf". Aynı kontrolde **3 ya da daha
+fazla coin aynı yönde ani hareket** alarmı verirse bunlar tek bir "🌊 PİYASA GENELİ ANİ DÜŞÜŞ/YÜKSELİŞ — N coin birlikte"
+mesajında toplanır (BTC satırı + her coin için tek satır; öğrenme için her coin yine ayrı kaydedilir, 👍/👎 ilk kayda — varsa
+BTC'ninkine — bağlanır). Neden: 12 altcoinin 14 günlük verisinde ani hareket alarmlarının **63/67'si piyasa geneliydi** ve
+67 alarm yalnız **15 ayrı anda** geldi (%87'si 3+ coinle aynı anda, bir seferde 12 coin) — yani tek olay için 10+ mesaj.
+Coine özgü hareketlerin farklı davranıp davranmadığı için örnek yetersiz (3 alarm); BTC satırı şimdilik bilgi amaçlıdır.
 Başlangıç eşikleri `alerts.py` dosyasının başındadır; açık türlerin eşikleri her pazartesi otomatik ayarlanır, türler
 rastgeleye göre performanslarına göre otomatik açılıp kapanır (güncel durum: `/alarm`, `/alarm tur`, `/alarmkarne`).
 Tablodaki sayılar başlangıç değerleridir. Kapalı bir tür gönderilmez ama eşiğe yaklaştığı anlar kaydedilip ölçülmeye

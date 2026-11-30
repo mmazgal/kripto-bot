@@ -773,12 +773,12 @@ async def alert_job(context: ContextTypes.DEFAULT_TYPE):
         results = await run(alerts.check_items, all_items)
         muted = await run(learn.mutes)  # 👎 "İlgilendirmiyor" ile sessize alınanlar
         for chat, items in per_chat.items():
-            for item in items:
-                for m in results.get(item, []):
-                    if (chat, item, learn.group_of(getattr(m, "kind", ""))) in muted:
-                        continue
-                    eid = getattr(m, "event_id", None)
-                    await send_html(context.bot, chat, m, vote_keyboard(eid) if eid else None)
+            mine = [m for item in items for m in results.get(item, [])
+                    if (chat, item, learn.group_of(getattr(m, "kind", ""))) not in muted]
+            # Aynı anda 3+ coin aynı yönde ani hareket → tek "piyasa geneli" mesajı
+            for m in await run(alerts.bundle, mine):
+                eid = getattr(m, "event_id", None)
+                await send_html(context.bot, chat, m, vote_keyboard(eid) if eid else None)
     try:  # fiyat hedefleri (alarm kapalı olsa da hedef kuran haberdar olsun)
         for chat, m in await run(F.check_targets):
             await send_html(context.bot, chat, m)
