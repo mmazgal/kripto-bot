@@ -56,7 +56,12 @@ COOLDOWN_TREND = 4 * 3600   # trend alarmı tekrar süresi
 COOLDOWN_DAILY = 20 * 3600  # günlük teknik sinyal tekrar süresi
 
 TUNABLE = ("K15", "K1H", "VOLUME_X", "VOLUME_K", "TREND_K", "REV_K")
-DEFAULTS = {k: globals()[k] for k in TUNABLE}
+# Alarm türleri açık/kapalı. Kapalı tür gönderilmez ama "gölgede" ölçülmeye devam eder; learn.py haftalık
+# ayarda rastgele anlara göre 1.5 kat iyi çıkanı açar, 1.15 katın altına düşeni kapatır.
+# Başlangıç (30.11.2026 denetimi, 13 coin 14 gün): hacim (sert hareket %25, rastgele %21) ve trend
+# (doğru yön %28, ters %39) rastgeleden anlamlı iyi değildi → kapalı.
+ENABLED = {"fast": True, "volume": False, "trend": False, "rev": True}
+DEFAULTS = {**{k: globals()[k] for k in TUNABLE}, **{f"ON_{t}": int(v) for t, v in ENABLED.items()}}
 CFG_VERSION = 0
 COOLDOWNS = {"fast": COOLDOWN_FAST, "volume": COOLDOWN_FAST, "trend": COOLDOWN_TREND, "rev": COOLDOWN_TREND}
 
@@ -76,6 +81,17 @@ class AlertMsg(str):
     event_id: int | None = None
     kind: str = ""
     item: str = ""
+
+
+def _fast_note() -> str:
+    """Son haftalık ölçümden: ani hareket alarmlarından sonra fiyat devam mı etti, geri mi döndü."""
+    import learn
+    s = (learn.get_kv("stats") or {}).get("fast")
+    if not s or s.get("n", 0) < 20 or "devam" not in s:
+        return ""
+    return (f"\n⚡ Sert hareket ihtimali yüksek (son {learn.TUNE_DAYS} günde %{s['sert'] * 100:.0f}, rastgele "
+            f"%{s['sert_base'] * 100:.0f}). Yön: %{s['ters'] * 100:.0f} geri döndü, %{s['devam'] * 100:.0f} devam etti"
+            f" — kovalamadan önce teyit bekle.")
 
 
 def _alert(text: str, item: str, kind: str, m: dict, day_ch: float) -> AlertMsg:
@@ -326,7 +342,8 @@ def check_symbol(item: str, report: bool = False) -> list[str]:
                 f"gün {day_ch:+.2f}% · hacim {m['vol_x']:.1f}x"]
 
     P = params()
-    sig = dict(classify(m, P))
+    # Kapalı türler gönderilmez (eşiğe yaklaştıkları için aday olarak kaydedilir → gölgede ölçülür)
+    sig = {t: k for t, k in classify(m, P) if ENABLED.get(t, True)}
     msgs = []
     head = f"<b>{label}</b> {fmt_price(m['price'])}"
     if "fast" in sig or (is_bist and abs(day_ch) >= BIST_DAY):
@@ -341,7 +358,7 @@ def check_symbol(item: str, report: bool = False) -> list[str]:
             msgs.append(_alert(
                 f"{title} — {head}\n15 dk: {m['ch15']:+.2f}% (normalin {abs(m['z15']):.0f} katı) · "
                 f"1 saat: {m['ch1h']:+.2f}% (normalin {abs(m['z1h']):.0f} katı) · gün: {day_ch:+.2f}%\n"
-                f"Hacim: normalin {m['vol_x']:.1f} katı\n👉 {cmd}", item, kind, m, day_ch))
+                f"Hacim: normalin {m['vol_x']:.1f} katı" + _fast_note() + f"\n👉 {cmd}", item, kind, m, day_ch))
     # Hacim: testte yönü tahmin etmedi (~%50) ama sonrasında hareketin sertleştiğini gösterdi.
     if "volume" in sig and _due(code, "volume", COOLDOWN_FAST):
         msgs.append(_alert(

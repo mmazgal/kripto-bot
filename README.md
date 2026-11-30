@@ -65,6 +65,7 @@ Tamamen ücretsiz servislerle çalışır: Render (sunucu), Supabase (veritaban�
 | `/alarm` · `/alarm ac` · `/alarm kapat` | Alarm durumu, açma/kapama |
 | `/alarm durum` | İzlenen varlıkların anlık ölçümleri (15 dk / 1 saat / 2 saat / gün değişimi, normalin kaç katı, hacim katı) |
 | `/alarm sessiz` · `/alarm sessiz temizle` | 👎 → "İlgilendirmiyor" ile sessize alınan alarmlar · hepsini geri aç |
+| `/alarm tur` · `/alarm tur hacim ac` · `/alarm tur trend kapat` | Alarm türlerini gör / elle aç-kapa (ani, hacim, trend, donus). Pazartesi ayarı performansa göre yeniden açıp kapatabilir |
 | `/hedef btc 60000` · `/hedef thyao hisse 350` | Fiyat hedefi kurar (yön otomatik belirlenir) |
 | `/hedef` · `/hedef sil 3` | Hedefleri listeler / siler |
 
@@ -105,18 +106,35 @@ Hisseler kodla ya da şirket adıyla bulunur (`aselsan` → `ASELS`).
 - Skor etiketleri: ≥0.5 Güçlü Yükseliş · ≥0.2 Yükseliş · ±0.2 Nötr · ≤-0.2 Düşüş · ≤-0.5 Güçlü Düşüş.
 
 ### Alarmlar (her 5 dakikada bir)
-| Alarm | Koşul | Tekrar |
-|---|---|---|
-| 🚨 Ani düşüş / 🚀 ani yükseliş | 15 dk'da varlığın normal 15 dk hareketinin **10 katı** veya 1 saatte normalin **10 katı** (en az ±%0.8 / ±%1.2). BIST'te ayrıca gün içi ±%4 (günde bir) | 2 saatte bir |
-| 📈 Trend başlangıcı | 2 saatte normalin **4 katı**, son 1 saatte de aynı yönde sürüyor, son 2 saatin hacmi normalin 1.3 katı, 15 dk ADX ≥ 20 ve yükseliyor | 4 saatte bir |
-| 🔄 Dip / tepe dönüşü | Son 4 saatin zirvesinden düşüş (dibinden yükseliş) normalin **4 katı**, 15 dk RSI ≤ 25 (≥ 75), son 1 saatte hacim normalin ≥ 3 katına çıkıp zirvesinin %60'ının altına sönmüş, fiyat son 1 saatin dibinden (tepesinden) ≥ 1 tipik 15 dk hareket kadar dönmüş. Mesajda **geçersizlik seviyesi** (o dip/tepe) ve geçmiş test sonucu yazar | 4 saatte bir |
-| 📊 Yüksek hacim | Son 15 dk hacmi **o saatin normalinin** 4 katı **ve** fiyat 15 dk'da normalin en az 4 katı oynamış (aynı anda ani hareket alarmı varsa ayrıca gönderilmez) | 2 saatte bir |
+| Alarm | Başlangıçta | Koşul | Tekrar |
+|---|---|---|---|
+| 🚨 Ani düşüş / 🚀 ani yükseliş | **açık** | 15 dk'da varlığın normal 15 dk hareketinin **10 katı** veya 1 saatte normalin **10 katı** (en az ±%0.8 / ±%1.2). BIST'te ayrıca gün içi ±%4 (günde bir). Mesajda son ölçümden "geri döndü / devam etti" oranı yazar | 2 saatte bir |
+| 🔄 Dip / tepe dönüşü | **açık** | Son 4 saatin zirvesinden düşüş (dibinden yükseliş) normalin **4 katı**, 15 dk RSI ≤ 25 (≥ 75), son 1 saatte hacim normalin ≥ 3 katına çıkıp zirvesinin %60'ının altına sönmüş, fiyat son 1 saatin dibinden (tepesinden) ≥ 1 tipik 15 dk hareket kadar dönmüş. Mesajda **geçersizlik seviyesi** (o dip/tepe) ve geçmiş test sonucu yazar | 4 saatte bir |
+| 📈 Trend başlangıcı | kapalı (gölgede ölçülür) | 2 saatte normalin **4 katı**, son 1 saatte de aynı yönde sürüyor, son 2 saatin hacmi normalin 1.3 katı, 15 dk ADX ≥ 20 ve yükseliyor | 4 saatte bir |
+| 📊 Yüksek hacim | kapalı (gölgede ölçülür) | Son 15 dk hacmi **o saatin normalinin** 4 katı **ve** fiyat 15 dk'da normalin en az 4 katı oynamış (aynı anda ani hareket alarmı varsa ayrıca gönderilmez) | 2 saatte bir |
 | 🔔 Teknik sinyal | Günlük SAR trend dönüşü, RSI 30'un altına / 70'in üstüne geçiş | Günde bir |
 | 🎯 Fiyat hedefi | `/hedef` ile kurulan seviye kırıldığında | Bir kez |
 
 İzlenen varlıklar: takip listesi + portföydekiler. BIST hisseleri yalnızca seans saatlerinde (hafta içi 10:00–18:10) kontrol edilir.
-Başlangıç eşikleri `alerts.py` dosyasının başındadır; ani hareket, trend ve hacim eşikleri her pazartesi otomatik ayarlanır
-(güncel değerler: `/alarm` veya `/alarmkarne`). Tablodaki sayılar başlangıç değerleridir.
+Başlangıç eşikleri `alerts.py` dosyasının başındadır; açık türlerin eşikleri her pazartesi otomatik ayarlanır, türler
+rastgeleye göre performanslarına göre otomatik açılıp kapanır (güncel durum: `/alarm`, `/alarm tur`, `/alarmkarne`).
+Tablodaki sayılar başlangıç değerleridir. Kapalı bir tür gönderilmez ama eşiğe yaklaştığı anlar kaydedilip ölçülmeye
+devam eder ("gölge"); rastgeleden 1.5 kat iyi çıkarsa pazartesi kendiliğinden açılır.
+
+**Denetim (30.11.2026, 13 coin × 14 gün, her tür kendi amacıyla ve rastgele anlarla kıyaslandı):**
+
+| Tür | Ölçüt | Sonuç | Rastgele | Kat | Karar |
+|---|---|---|---|---|---|
+| 🚨 Ani hareket | 4 saatte sert hareket | %53–68 | %21–29 | **~2.4x** | açık — ama fiyat çoğunlukla **geri döndü** (%45–57 ters, %29–32 devam); mesaj bunu söyler |
+| 🔄 Dip/tepe dönüşü | 4 saatte doğru yön | %33–41 | %24–28 | ~1.3–1.5x | açık — en düşük ters gitme oranı (%13–18) |
+| 📊 Yüksek hacim | 4 saatte sert hareket | %25–42 | %21–29 | ~1.2–1.4x | kapalı (gölgede) |
+| 📈 Trend başlangıcı | 4 saatte doğru yön | %28–32 | %24–28 | ~1.0–1.1x | kapalı (gölgede) — geç çalıyor, ardından çoğunlukla geri çekilme |
+
+Denetim öncesinde günde ~31 alarm geliyordu (13 coin); %64'ü son iki türdendi. Şimdi hedef coin başına günde en fazla 1.
+Ayrıca eski haftalık rapor tüm türleri tek ölçütle ("sert hareket") puanlıyordu — dönüş alarmı yanlışlıkla başarısız
+görünüyordu — ve "yakalama" oranını tekrar eden olaylar üzerinden sayıyordu (yapay olarak ~%8); ikisi de düzeltildi.
+Aralıklar, aynı dönemin iki farklı ölçümünden (sabit tipik hareket / yuvarlanan tipik hareket) gelir. 14 gün ve düşen
+piyasa (-%6.7): küçük örneklem.
 
 **Neden "normalin katı"?** Sabit yüzde her coinde farklı anlama geliyordu: 30 günlük veride (Kasım 2026) "15 dk'da %2.5 /
 1 saatte %4" kuralı BTC'de günde 0.25, SOL'de 0.35, DOGE'de 0.45, PEPE'de 0.9 alarm üretiyordu (BTC için %2.5 normalin 16
@@ -157,10 +175,14 @@ Adım adım doğruya yaklaşma döngüsü: **kaydet → sonucu ölç → puanla 
    Adaylar sayesinde kaçırılan hareketler ve eşiği değiştirmenin etkisi de ölçülebilir.
 2. **Ölçüm (saatlik):** Olaydan 1, 4 ve 24 saat sonra fiyat ve 4/24 saat içindeki en yüksek/en düşük seviye.
    Hareketler varlığın *tipik* hareketine göre değerlendirilir (BTC ile PEPE kıyaslanabilsin).
-3. **"İşe yaradı" tanımları** (hepsi birlikte ölçülür):
-   *sert* (4 saatte tipik hareketin 3 katı uç, yön fark etmez) · *devam* (4 saatte aynı yönde) ·
-   *trend* (24 saatte aynı yönde güçlü) · *dönüş* (4 saatte ters yöne: dip/tepe).
-   Alarmların altındaki **👍/👎** oylarıyla en çok örtüşen tanım hedef seçilir (en az 8 oy; o zamana kadar *sert*).
+3. **"İşe yaradı" tanımları:**
+   *sert* (4 saatte tipik hareketin 3 katı uç, yön fark etmez) · *devam* (4 saatte alarmın beklediği yönde) ·
+   *trend* (24 saatte aynı yönde güçlü) · *dönüş* (4 saatte ters yöne).
+   **Her tür kendi amacıyla puanlanır:** ani hareket ve hacim → *sert* ("sert hareket gelecek" der), trend ve dip/tepe
+   dönüşü → *devam* ("şu yöne gidecek" der). Bir türde **8 oy** birikince o türün tanımı oylarınla en çok örtüşen
+   tanıma geçer. Her sonuç **rastgele anlarla** kıyaslanır: geçmiş yeniden oynatılırken 2 saatte bir seçilen anlarda
+   aynı tanımların ne sıklıkla gerçekleştiği ölçülür (`alert_config` → `baseline`); raporlar "rastgeleye göre kaç kat"
+   gösterir (1.0x = işe yaramıyor).
    **👎'den sonra sebep sorulur** ve her sebep doğrudan bir eylemdir (son 14 günde aynı alarm türü için en az 3 kez):
 
    | Sebep | Ne olur |
@@ -173,19 +195,25 @@ Adım adım doğruya yaklaşma döngüsü: **kaydet → sonucu ölç → puanla 
    Sebepler ek bir tablo gerektirmez: oy değerinde saklanır (1 👍, -1 👎, -2 geç kaldı, -3 ters gitti, -4 küçük kaldı,
    -5 ilgilendirmiyor); sessize almalar `notified` tablosunda `mute:` anahtarıyla tutulur. Sebepler Gemini'nin haftalık
    yorumuna da verilir.
-4. **Günlük karne (09:10):** Dünün alarmları, her tanıma göre isabet (gönderilen vs adaylar), oylar ve
+4. **Günlük karne (09:10):** Dünün alarmları, her türün kendi ölçütüyle isabeti (rastgele oranla birlikte), oylar ve
    dünün büyük hareketlerinden hangilerinde zamanında alarm olduğu.
 5. **Geçmişi yeniden oynatma:** Bir hafta veri beklemek yerine, takip edilen varlıkların son 14 günü 5 dakikalık
    mumlarla **canlı kontrolle aynı kodla** (`alerts.metrics_frame` + `alerts.classify`) yeniden oynatılır; eşiğe
    yaklaşan anlar sonuçlarıyla birlikte `source='backfill'` olarak kaydedilir. `/alarmkarne gecmis` ile hemen,
    ayrıca her pazartesi ayar turundan önce otomatik çalışır (yeni eklenen varlıklar da dahil olsun). Canlı kayıtların
    başladığı andan sonrası oynatılmaz (çift sayılmasın); karne ve durum raporları yalnız canlı kayıtları sayar.
-6. **Haftalık ayar (pazartesi 09:20, otomatik uygulanır):** Son 14 günün olayları üzerinde 15625 eşik kombinasyonu
-   (6 eşik × 5 adım, ~7 sn) simüle edilir, F0.5 skoru (isabet, yakalamadan 2 kat önemli) en iyi olan seçilir. Korumalar: her
-   eşik turda en fazla %25 değişir (bu sayede kötü çıkan değişiklik sonraki hafta geri alınabilir), en az 7 günlük veri
-   ve 12 simüle alarm gerekir, varlık başına günde 2.5'ten fazla alarm üreten ayar seçilmez, kazanç anlamlı değilse
-   değişiklik yapılmaz. Gemini sonuçları Türkçe yorumlar. Ayarlanan eşikler (hepsi "normalin katı"): ani hareket
-   15 dk / 1 saat, hacim, hacim alarmı için fiyat, trend başlangıcı 2 saat, dip/tepe dönüşü öncesi hareket.
+6. **Haftalık ayar (pazartesi 09:20, otomatik uygulanır):**
+   - **Tür aç/kapa:** Her tür (kapalılar gölgeden) kendi ölçütünde rastgeleye göre **≥1.5x** ise açılır, açıkken
+     **<1.15x**'e düşerse kapanır (en az 20 simüle alarm; en az bir tür açık kalır). Elle: `/alarm tur hacim ac`.
+   - **Eşikler:** Yalnız açık türlerin eşikleri, son 14 günün olayları üzerinde (en fazla 6 eşik × 5 adım) simüle
+     edilir; F0.5 skoru (isabet, yakalamadan 2 kat önemli) en iyi olan seçilir. *Yakalama* = son 14 gündeki **ayrı**
+     büyük hareketlerin (aynı coinde 4 saatten yakın sert olaylar tek hareket sayılır) kaçında 1 saat önce ya da hareket
+     sırasında alarm vardı.
+   - **Korumalar:** her eşik turda en fazla %25 değişir (kötü çıkan değişiklik sonraki hafta geri alınabilir), en az 7
+     günlük veri ve 12 simüle alarm gerekir, açık türler toplamda **coin başına günde 1'den fazla** alarm üretemez (mevcut
+     ayar bunu aşıyorsa en az alarm üreten seçilir), kazanç anlamlı değilse değişiklik yapılmaz.
+   - Gemini, türlerin rastgeleye göre katlarını, varlık/saat kırılımını ve 👎 sebeplerini görür; alarm sayısını artırmayı
+     önermemesi istenir. Tür istatistikleri (`alert_config` → `stats`) ani hareket mesajındaki geri dönüş notunda kullanılır.
 
 Veri boyutu: günde birkaç yüz satır + yeniden oynatma (~1000 satır/hafta; ~2-3 MB/ay); 90 günden eski kayıtlar silinir.
 İlk denemeler (Kasım 2026, küçük örneklem): eski sabit eşikli ani hareket alarmlarından sonra fiyat 4 saatte daha sık

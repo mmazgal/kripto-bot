@@ -552,6 +552,23 @@ async def alarm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     chat = update.effective_chat.id
     arg = (context.args[0].lower() if context.args else "")
+    if arg in ("tur", "tür", "turler", "türler"):
+        names = {"ani": "fast", "hareket": "fast", "hacim": "volume", "trend": "trend", "donus": "rev",
+                 "dönüş": "rev", "dip": "rev", "tepe": "rev"}
+        a = [x.lower() for x in context.args[1:]]
+        if len(a) >= 2 and a[0] in names and a[1] in ("ac", "aç", "kapat"):
+            typ, on = names[a[0]], a[1] != "kapat"
+            v = await run(learn.set_enabled, typ, on)
+            await reply(update, f"{learn.TYPE_TR[typ]} alarmı {'açıldı ✅' if on else 'kapatıldı 🔕'} (ayar v{v}). "
+                                "Not: pazartesi ayarı, rastgeleden 1.5 kat iyi olan türü açar, 1.15 katın altına "
+                                "düşeni kapatır.", html_mode=False)
+        else:
+            await run(learn.apply_config)
+            await reply(update, "Alarm türleri:\n" + "\n".join(
+                f"• {learn.TYPE_TR[t]}: {'AÇIK' if alerts.ENABLED[t] else 'kapalı (gölgede ölçülüyor)'}"
+                for t in learn.TYPES) + "\n\nDeğiştirmek: /alarm tur hacim ac · /alarm tur trend kapat · "
+                "/alarm tur ani ac · /alarm tur donus kapat\nPerformans: /alarmkarne", html_mode=False)
+        return
     if arg in ("sessiz", "sustur"):
         if len(context.args) > 1 and context.args[1].lower() in ("temizle", "ac", "aç", "sil"):
             n = await run(learn.clear_mutes, chat)
@@ -579,6 +596,8 @@ async def alarm(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         s = await run(F.get_settings, chat)
         items = await run(F.alert_items, chat)
+        await run(learn.apply_config)
+        off = lambda t: "" if alerts.ENABLED.get(t, True) else " (KAPALI, gölgede ölçülüyor)"  # noqa: E731
         await update.effective_message.reply_text(
             f"🚨 Alarmlar: {'AÇIK ✅' if s.get('alerts_on') else 'KAPALI 🔕'}\n"
             f"İzlenenler (takip listesi + portföy): {', '.join(F.label(i) for i in items)}\n"
@@ -586,18 +605,19 @@ async def alarm(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Alarm türleri:\n"
             "Eşikler her varlığın kendi oynaklığına göredir (BTC ile PEPE aynı ölçülmez) ve her pazartesi "
             "otomatik ayarlanır (/alarmkarne):\n"
-            f"• Ani düşüş/yükseliş: 15 dk'da normal hareketin {alerts.K15:g} katı veya 1 saatte {alerts.K1H:g} katı "
+            f"• Ani düşüş/yükseliş{off('fast')}: 15 dk'da normal hareketin {alerts.K15:g} katı veya 1 saatte {alerts.K1H:g} katı "
             f"(en az ±%{alerts.FLOOR_15M:g} / ±%{alerts.FLOOR_1H:g})\n"
-            f"• Trend başlangıcı: 2 saatte normalin {alerts.TREND_K:g} katı, aynı yönde sürüyor, hacim artmış, ADX yükseliyor\n"
-            f"• Dip/tepe dönüşü: son 4 saatte normalin {alerts.REV_K:g} katı düşüş (yükseliş), 15 dk RSI ≤{alerts.REV_RSI:g} "
+            f"• Trend başlangıcı{off('trend')}: 2 saatte normalin {alerts.TREND_K:g} katı, aynı yönde sürüyor, hacim artmış, ADX yükseliyor\n"
+            f"• Dip/tepe dönüşü{off('rev')}: son 4 saatte normalin {alerts.REV_K:g} katı düşüş (yükseliş), 15 dk RSI ≤{alerts.REV_RSI:g} "
             f"(≥{100 - alerts.REV_RSI:g}), hacim zirve yapıp sönmüş, fiyat dönmeye başlamış\n"
-            f"• Yüksek hacim: son 15 dk hacmi o saatin normalinin {alerts.VOLUME_X:g} katı ve fiyat normalin "
+            f"• Yüksek hacim{off('volume')}: son 15 dk hacmi o saatin normalinin {alerts.VOLUME_X:g} katı ve fiyat normalin "
             f"{alerts.VOLUME_K:g} katı oynamış\n"
             "• Teknik sinyal: günlük SAR trend dönüşü, RSI 30/70 geçişi\n"
             "• Fiyat hedefleri: /hedef\n\n"
             "Alarmların altındaki 👍/👎 ile geri bildirim ver; 👎'de sebep seçersen (geç kaldı, ters gitti, "
             "küçük kaldı, ilgilendirmiyor) eşikler ona göre ayarlanır.\n\n"
-            "/alarm ac · /alarm kapat · /alarm durum (anlık ölçümler) · /alarm sessiz (sessize alınanlar)" + db_warning())
+            "/alarm ac · /alarm kapat · /alarm durum (anlık ölçümler) · /alarm sessiz (sessize alınanlar) · "
+            "/alarm tur (türleri aç/kapa)" + db_warning())
 
 
 async def hedef(update: Update, context: ContextTypes.DEFAULT_TYPE):

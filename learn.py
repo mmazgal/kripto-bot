@@ -35,8 +35,17 @@ BACKFILL_DAYS = 14                     # geçmişi yeniden oynatma süresi
 TUNE_DAYS = 14                         # ayar için bakılan geçmiş
 MIN_DATA_DAYS = 7                      # ilk ayar için en az bu kadar günlük kayıt
 MIN_FIRED = 12                         # simülasyonda en az bu kadar alarm çıkmalı
-MAX_PER_ITEM_DAY = 2.5                 # bundan sık alarm üreten ayar kabul edilmez (yakalamak için
+MAX_PER_ITEM_DAY = 1.0                 # açık türlerin toplamı: varlık başına günde en fazla ~1 alarm
+                                       # (30.11 denetimi: günde 31 alarm gürültüydü; yakalamak için
                                        # eşikleri sınırsız gevşetmesin)
+TYPES = ("fast", "volume", "trend", "rev")
+# Her tür kendi amacıyla puanlanır: ani hareket/hacim "sert hareket gelecek" der, trend/dönüş "şu yöne
+# gidecek" der. (30.11 denetimi: hepsini "sert" ile ölçmek dönüş alarmını yanlışlıkla başarısız gösterdi.)
+TYPE_DEF = {"fast": "sert", "volume": "sert", "trend": "devam", "rev": "devam"}
+TYPE_TR = {"fast": "🚨 Ani hareket", "volume": "📊 Yüksek hacim", "trend": "📈 Trend başlangıcı",
+           "rev": "🔄 Dip/tepe dönüşü"}
+ENABLE_LIFT, DISABLE_LIFT = 1.5, 1.15  # rastgeleye göre kat: bu üstü açılır / bu altı kapanır
+MIN_TYPE_N = 20                        # açma/kapama kararı için türde en az bu kadar (simüle) alarm
 MIN_GAIN = 0.03                        # yeni ayar skoru en az bu kadar iyi olmalı
 MIN_VOTES = 8                          # hedef tanımı oylardan seçmek için gereken oy
 RETENTION_DAYS = 90
@@ -143,13 +152,39 @@ def get_config(force: bool = False) -> dict:
 
 
 def apply_config():
-    """Veritabanındaki eşikleri alerts modülüne uygular (alarm kontrolünden önce çağrılır)."""
+    """Veritabanındaki eşikleri ve açık/kapalı türleri alerts modülüne uygular (alarm kontrolünden önce)."""
     import alerts
     cfg = get_config()
     for k, v in cfg["params"].items():
         if k in TUNABLE:
             setattr(alerts, k, float(v))
+        elif k.startswith("ON_") and k[3:] in alerts.ENABLED:
+            alerts.ENABLED[k[3:]] = bool(int(v))
     alerts.CFG_VERSION = cfg["version"]
+
+
+_kv_cache: dict[str, tuple[float, object]] = {}
+
+
+def get_kv(key: str):
+    """alert_config tablosunda JSON değer (ör. 'stats', 'baseline'); 10 dk önbellek. Yoksa None."""
+    hit = _kv_cache.get(key)
+    if hit and time.time() - hit[0] < 600:
+        return hit[1]
+    val = None
+    try:
+        rows = store.select("alert_config", {"key": key})
+        val = json.loads(rows[0]["params"]) if rows else None
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Ayar okunamadı (%s): %s", key, ex)
+    _kv_cache[key] = (time.time(), val)
+    return val
+
+
+def set_kv(key: str, value):
+    store.insert("alert_config", {"key": key, "version": 0, "params": json.dumps(value),
+                                  "updated_at": _iso(_now())}, upsert=True)
+    _kv_cache[key] = (time.time(), value)
 
 
 def save_config(params: dict, version: int):
@@ -380,13 +415,40 @@ def _replay_item(item: str, days: int, until: datetime) -> list[dict]:
             continue
         row.update({"typ4": round(typ4, 3), "typ24": round(typ24, 3), "stage": 2 if row.get("ret24h") is not None else 1})
         rows.append(row)
+    _baseline_acc[item] = _random_rates(df, start, typ4, typ24)
     return rows
+
+
+_baseline_acc: dict[str, dict] = {}
+
+
+def _random_rates(df, start: datetime, typ4: float, typ24: float) -> dict:
+    """Rastgele anlarda (2 saatte bir) tanımların gerçekleşme sayıları: alarmların 'rastgeleye göre kaç kat'
+    iyi olduğunu ölçmek için. Yön tahmini rastgele kabul edilir (devam/trend olasılığı yarıya bölünür)."""
+    c, hi, lo, idx = df["close"].values, df["high"].values, df["low"].values, df.index
+    n = {"n": 0, "sert": 0, "devam": 0.0, "n24": 0, "trend": 0.0}
+    for t in idx[(idx >= start)][::24]:
+        i = idx.searchsorted(t, side="right")
+        j4 = idx.searchsorted(t + timedelta(hours=4), side="right")
+        if t + timedelta(hours=4) > idx[-1] or j4 <= i:
+            continue
+        p = c[i - 1]
+        n["n"] += 1
+        n["sert"] += int(max(hi[i:j4].max() / p - 1, 1 - lo[i:j4].min() / p) * 100 >= 3 * typ4)
+        n["devam"] += 0.5 * (abs(c[j4 - 1] / p - 1) * 100 >= typ4)
+        j24 = idx.searchsorted(t + timedelta(hours=24), side="right")
+        if t + timedelta(hours=24) <= idx[-1] and j24 > i:
+            n["n24"] += 1
+            n["trend"] += 0.5 * (abs(c[j24 - 1] / p - 1) * 100 >= 1.5 * typ24)
+    return n
 
 
 def backfill(items: list[str], days: int = BACKFILL_DAYS) -> dict[str, int]:
     """Son `days` günü yeniden oynatıp alert_events'e (source='backfill') yazar; öncekini siler.
-    Canlı kayıtların başladığı andan sonrası oynatılmaz (çift sayılmasın)."""
+    Canlı kayıtların başladığı andan sonrası oynatılmaz (çift sayılmasın). Ayrıca rastgele anlardaki
+    oranları ölçüp 'baseline' olarak kaydeder."""
     out = {}
+    _baseline_acc.clear()
     live = [r for r in _events(_now() - timedelta(days=days)) if r.get("source") != "backfill"]
     for item in items:
         try:
@@ -398,6 +460,16 @@ def backfill(items: list[str], days: int = BACKFILL_DAYS) -> dict[str, int]:
         except Exception as ex:  # noqa: BLE001
             log.warning("Geçmiş yeniden oynatılamadı (%s): %s", item, ex)
             out[item] = -1
+    acc = list(_baseline_acc.values())
+    tot, tot24 = sum(a["n"] for a in acc), sum(a["n24"] for a in acc)
+    if tot >= 50:
+        try:
+            set_kv("baseline", {"n": tot, "sert": float(sum(a["sert"] for a in acc) / tot),
+                                "devam": float(sum(a["devam"] for a in acc) / tot),
+                                "trend": float(sum(a["trend"] for a in acc) / tot24) if tot24 else 0.2,
+                                "at": _iso(_now())})
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Rastgele oranlar kaydedilemedi: %s", ex)
     return out
 
 
@@ -569,134 +641,250 @@ def definition_agreement(events_by_id: dict, votes: list[dict]) -> dict[str, tup
     return out
 
 
+def type_definitions(events_by_id: dict, votes: list[dict]) -> dict[str, tuple[str, str]]:
+    """Her alarm türü için hedef tanım: o türde en az MIN_VOTES oy varsa oylarla en çok örtüşen tanım,
+    yoksa türün kendi amacı (TYPE_DEF)."""
+    out = {}
+    for typ in TYPES:
+        vs = [v for v in votes if (ev := events_by_id.get(int(v["event_id"]))) and group_of(ev["kind"]) == typ]
+        agr = definition_agreement(events_by_id, vs)
+        best = max(agr, key=lambda k: (agr[k][0], agr[k][1]))
+        if agr[best][1] >= MIN_VOTES:
+            out[typ] = (best, f"oylarınla %{agr[best][0] * 100:.0f} örtüşüyor ({agr[best][1]} oy)")
+        else:
+            out[typ] = (TYPE_DEF[typ], f"türün amacı ({len(vs)}/{MIN_VOTES} oy)")
+    return out
+
+
 def choose_definition(events_by_id: dict, votes: list[dict]) -> tuple[str, str]:
+    """(Geriye uyumluluk) tüm oylara göre tek tanım."""
     agr = definition_agreement(events_by_id, votes)
     best = max(agr, key=lambda k: (agr[k][0], agr[k][1]))
     if agr[best][1] >= MIN_VOTES:
         return best, f"oylarınla %{agr[best][0] * 100:.0f} örtüşüyor ({agr[best][1]} oy)"
-    total = len(votes)
-    return DEFAULT_DEF, f"henüz yeterli oy yok ({total}/{MIN_VOTES}), varsayılan tanım"
+    return DEFAULT_DEF, f"henüz yeterli oy yok ({len(votes)}/{MIN_VOTES}), varsayılan tanım"
 
 
 # ---------------- 4. Simülasyon ve ayar ----------------
-class Sim:
-    """Simülasyon için olaylar numpy dizilerine çevrilir (3125 kombinasyon hızlı denensin).
-    Karar mantığı alerts.classify ile aynıdır (vektör hali)."""
+def _sign(x):
+    return np.sign(np.nan_to_num(x)).astype(int)
 
-    def __init__(self, rows: list[dict]):
+
+class Sim:
+    """Olaylar numpy dizilerine çevrilir (binlerce eşik kombinasyonu hızlı denensin). Karar mantığı
+    alerts.classify'ın vektör halidir. Her tür kendi tanımıyla ve kendi beklenen yönüyle puanlanır."""
+
+    def __init__(self, rows: list[dict], defs: dict[str, str]):
         import alerts
         P = alerts.params()
         self.rows = rows
-        g = lambda k: np.array([abs(r[k] or 0.0) for r in rows])  # noqa: E731
-        self.az15, self.az1h, self.az2h = g("z15"), g("z1h"), g("z2h")
-        self.ac15, self.ac1h, self.vx = g("ch15"), g("ch1h"), np.array([r["vol_x"] or 0.0 for r in rows])
-        self.tok = np.array([alerts.trend_ok(r, P) for r in rows])   # eşikten bağımsız trend koşulları
-        self.rok = np.array([alerts.rev_ok(r, P) for r in rows])     # dönüş koşulları: +1 dip, -1 tepe, 0
-        self.zdd = np.array([r.get("zdd") or 0.0 for r in rows])
-        self.zru = np.array([r.get("zru") or 0.0 for r in rows])
-        self.lab = np.array([r["_lab"] for r in rows])
+        a = lambda k: np.array([np.nan if r.get(k) is None else float(r[k]) for r in rows])  # noqa: E731
+        ch15, ch1h, ch2h = a("ch15"), a("ch1h"), a("ch2h")
+        self.az15 = np.abs(np.nan_to_num(a("z15")))
+        self.az1h = np.abs(np.nan_to_num(a("z1h")))
+        self.az2h = np.abs(np.nan_to_num(a("z2h")))
+        self.ac15, self.ac1h = np.abs(np.nan_to_num(ch15)), np.abs(np.nan_to_num(ch1h))
+        self.vx = np.nan_to_num(a("vol_x"))
+        self.tok = np.array([alerts.trend_ok(r, P) for r in rows], dtype=bool)  # eşikten bağımsız trend koşulları
+        self.rok = np.array([alerts.rev_ok(r, P) for r in rows], dtype=int)     # dönüş: +1 dip, -1 tepe, 0
+        self.zdd, self.zru = np.nan_to_num(a("zdd")), np.nan_to_num(a("zru"))
         self.ts = np.array([r["_ts"] for r in rows])
-        self.item = [r["item"] for r in rows]
+        self.item = np.array([r["item"] for r in rows])
         self.floor15, self.floor1h = P["FLOOR_15M"], P["FLOOR_1H"]
         self.n_days = max(len({r["_day"] for r in rows}), 1)
-        self.n_items = max(len(set(self.item)), 1)
+        self.n_items = max(len(set(self.item.tolist())), 1)
+        # Türlerin beklediği yön
+        dom = np.where(np.abs(np.nan_to_num(ch1h)) >= np.abs(np.nan_to_num(ch15)), ch1h, ch15)
+        dirs = {"fast": _sign(dom), "volume": _sign(ch15), "trend": _sign(ch2h), "rev": self.rok}
+        up4, dn4, r4, r24, t4, t24 = a("up4"), a("dn4"), a("ret4h"), a("ret24h"), a("typ4"), a("typ24")
+        sert = np.nan_to_num(np.maximum(up4, -dn4)) >= 3 * t4
 
-    def run(self, p: dict) -> dict:
-        import alerts
+        def lab(defn, d):
+            if defn == "sert":
+                return sert
+            if defn == "devam":
+                return np.nan_to_num(d * r4) >= t4
+            if defn == "donus":
+                return np.nan_to_num(-d * r4) >= t4
+            return np.nan_to_num(d * r24) >= 1.5 * np.nan_to_num(t24, nan=1e9)   # trend
+        self.lab = {t: lab(defs[t], dirs[t]) for t in TYPES}
+        self.ters = {t: np.nan_to_num(-dirs[t] * r4) >= t4 for t in TYPES}
+        self.devam = {t: np.nan_to_num(dirs[t] * r4) >= t4 for t in TYPES}
+        self.sert = sert
+        # Ayrı büyük hareketler: "sert" olan olaylar, aynı varlıkta 4 saatten yakınsa aynı hareket sayılır
+        self.moves = []
+        for it in set(self.item.tolist()):
+            ts = np.sort(self.ts[(self.item == it) & sert])
+            if len(ts):
+                cuts = np.flatnonzero(np.diff(ts) > 4 * 3600)
+                starts = np.r_[ts[0], ts[cuts + 1]]
+                ends = np.r_[ts[cuts], ts[-1]]
+                self.moves += [(it, s, e) for s, e in zip(starts, ends)]
+
+    def masks(self, p: dict) -> dict:
         fast = ((self.az15 >= p["K15"]) & (self.ac15 >= self.floor15)) | \
                ((self.az1h >= p["K1H"]) & (self.ac1h >= self.floor1h))
-        vol = ~fast & (self.vx >= p["VOLUME_X"]) & (self.az15 >= p["VOLUME_K"])
-        trd = ~fast & self.tok & (self.az2h >= p["TREND_K"])
-        rev = ~fast & (((self.rok > 0) & (self.zdd <= -p["REV_K"])) | ((self.rok < 0) & (self.zru >= p["REV_K"])))
+        return {"fast": fast,
+                "volume": ~fast & (self.vx >= p["VOLUME_X"]) & (self.az15 >= p["VOLUME_K"]),
+                "trend": ~fast & self.tok & (self.az2h >= p["TREND_K"]),
+                "rev": ~fast & (((self.rok > 0) & (self.zdd <= -p["REV_K"])) |
+                                ((self.rok < 0) & (self.zru >= p["REV_K"])))}
+
+    def run(self, p: dict, enabled=None) -> dict:
+        """Skor yalnız açık türlerden; tür bazında istatistik (kapalılar = gölge) hepsi için."""
+        import alerts
+        enabled = set(enabled if enabled is not None else TYPES)
         fired = hits = 0
-        caught = np.zeros(len(self.rows), dtype=bool)
-        for typ, mask in (("fast", fast), ("volume", vol), ("trend", trd), ("rev", rev)):
+        per = {}
+        fired_ts: dict[str, list] = {}
+        for typ, mask in self.masks(p).items():
             cd = alerts.COOLDOWNS[typ]
             last: dict[str, float] = {}
+            idx = []
             for i in np.flatnonzero(mask):
                 if self.ts[i] - last.get(self.item[i], -1e18) < cd:
                     continue
                 last[self.item[i]] = self.ts[i]
-                fired += 1
-                hits += int(self.lab[i])
-                caught[i] = True
-        positives = int(self.lab.sum())
+                idx.append(i)
+            idx = np.array(idx, dtype=int)
+            n = len(idx)
+            h = int(self.lab[typ][idx].sum()) if n else 0
+            per[typ] = {"n": n, "hit": h / n if n else 0.0,
+                        "ters": float(self.ters[typ][idx].mean()) if n else 0.0,
+                        "devam": float(self.devam[typ][idx].mean()) if n else 0.0,
+                        "sert": float(self.sert[idx].mean()) if n else 0.0}
+            if typ in enabled:
+                fired += n
+                hits += h
+                for i in idx:
+                    fired_ts.setdefault(self.item[i], []).append(self.ts[i])
+        caught = sum(1 for it, s, e in self.moves if any(s - 3600 <= t <= e for t in fired_ts.get(it, ())))
         prec = hits / fired if fired else 0.0
-        rec = int((caught & self.lab).sum()) / positives if positives else 0.0
+        rec = caught / len(self.moves) if self.moves else 0.0
         b2 = 0.25  # F0.5: isabet yakalamadan 2 kat önemli
         f = (1 + b2) * prec * rec / (b2 * prec + rec) if prec + rec else 0.0
-        return {"fired": fired, "hits": hits, "precision": prec, "recall": rec, "f": f,
-                "per_item_day": fired / self.n_days / self.n_items}
+        return {"fired": fired, "hits": hits, "precision": prec, "recall": rec, "f": f, "moves": len(self.moves),
+                "caught": caught, "per_item_day": fired / self.n_days / self.n_items, "per_type": per}
 
 
 def simulate(rows: list[dict], params: dict, definition: str = DEFAULT_DEF) -> dict:
-    return Sim(rows).run(params)
+    return Sim(rows, {t: definition for t in TYPES}).run(params)
 
 
-def _prepare(rows: list[dict], definition: str) -> list[dict]:
+def _prepare(rows: list[dict], definition: str | None = None) -> list[dict]:
+    """Ölçülmüş (en az 4 saatlik sonucu olan) olaylar. definition verilirse '_lab' de eklenir (raporlar için)."""
     out = []
     for r in rows:
-        if r.get("kind") not in TUNED_KINDS or r.get("z15") is None:
-            continue
-        lab = label(r, definition)
-        if lab is None:
+        if r.get("kind") not in TUNED_KINDS or r.get("z15") is None or r.get("ret4h") is None:
             continue
         x = _norm(r)
+        if not x.get("typ4"):
+            continue
         at = _parse(r["at"])
-        x.update({"_lab": bool(lab), "_ts": at.timestamp(), "_day": at.astimezone(TR).date()})
+        x.update({"_ts": at.timestamp(), "_day": at.astimezone(TR).date()})
+        if definition:
+            lab = label(r, definition)
+            if lab is None:
+                continue
+            x["_lab"] = bool(lab)
         out.append(x)
     out.sort(key=lambda x: x["_ts"])
     return out
 
 
+def baseline() -> dict:
+    """Rastgele anlarda tanımların gerçekleşme oranı (geçmişi yeniden oynatırken ölçülür)."""
+    b = get_kv("baseline") or {}
+    return {"sert": b.get("sert", 0.21), "devam": b.get("devam", 0.24), "donus": b.get("devam", 0.24),
+            "trend": b.get("trend", 0.2), "n": b.get("n", 0)}
+
+
+def _grid(cur: dict, steps_of: dict):
+    for steps in itertools.product(*(steps_of[k] for k in TUNABLE)):
+        yield {k: round(min(max(cur[k] * s, LIMITS[k][0]), LIMITS[k][1]), 2) for k, s in zip(TUNABLE, steps)}
+
+
 def tune(apply: bool = True, force: bool = False) -> dict:
     """Haftalık ayar turu. Döner: rapor sözlüğü (metin için weekly_text)."""
     cfg = get_config(force=True)
-    cur = {k: float(cfg["params"][k]) for k in TUNABLE}
+    params = dict(cfg["params"])
+    cur = {k: float(params[k]) for k in TUNABLE}
+    enabled = {t for t in TYPES if int(params.get(f"ON_{t}", 1))}
     since = _now() - timedelta(days=TUNE_DAYS)
     raw = _events(since)
     if not raw:
         return {"status": "nodata", "cur": cur, "version": cfg["version"]}
     first = min(_parse(r["at"]) for r in raw)
     data_days = (_now() - first).total_seconds() / 86400
-    by_id = {int(r["id"]): r for r in store.select("alert_events", {"at": ("gte", _iso(_now() - timedelta(days=RETENTION_DAYS)))})}
+    by_id = {int(r["id"]): r for r in store.select(
+        "alert_events", {"at": ("gte", _iso(_now() - timedelta(days=RETENTION_DAYS)))})}
     votes = _votes()
-    definition, why = choose_definition(by_id, votes)
-    rows = _prepare(raw, definition)
-    sim = Sim(rows)
-    base = sim.run(cur)
-    rep = {"status": "ok", "cur": cur, "version": cfg["version"], "definition": definition, "why": why,
+    tdefs = type_definitions(by_id, votes)
+    defs = {t: d for t, (d, _) in tdefs.items()}
+    rows = _prepare(raw)
+    sim = Sim(rows, defs)
+    base_line = baseline()
+    base = sim.run(cur, enabled)
+    rep = {"status": "ok", "cur": cur, "version": cfg["version"], "defs": tdefs, "baseline": base_line,
            "data_days": data_days, "n_rows": len(rows), "base": base, "new": cur, "best": base, "applied": False,
+           "enabled": sorted(enabled), "enabled_new": sorted(enabled), "toggles": {},
            "agreement": definition_agreement(by_id, votes)}
     if data_days < MIN_DATA_DAYS and not force:
         rep["status"] = "waiting"
         return rep
-    # Senin 👎 sebeplerin: "geç kaldı" çoksa o grubun eşikleri yalnız düşebilir, "küçük kaldı" çoksa yalnız
-    # yükselebilir. Bu durumda değişiklik, skor kazancı küçük olsa da uygulanır (geri bildirim önceliklidir).
+    # 1) Tür aç/kapa: kendi tanımında rastgeleye göre kat (gölgedekiler dahil, mevcut eşiklerle)
+    new_enabled = set(enabled)
+    for t, s in base["per_type"].items():
+        if s["n"] < MIN_TYPE_N:
+            continue
+        lift = s["hit"] / max(base_line[defs[t]], 1e-6)
+        if t not in enabled and lift >= ENABLE_LIFT:
+            new_enabled.add(t)
+            rep["toggles"][t] = ("on", lift)
+        elif t in enabled and lift < DISABLE_LIFT and len(new_enabled) > 1:
+            new_enabled.discard(t)
+            rep["toggles"][t] = ("off", lift)
+    # 2) Eşikler: yalnız açık türlerin eşikleri değişir. 👎 sebepleri: "geç kaldı" → yalnız düşebilir,
+    #    "küçük kaldı" → yalnız yükselebilir; bu durumda değişiklik kazanç küçük olsa da uygulanır.
     rep["reasons"] = reason_summary()
     rep["nudges"] = nudges(rep["reasons"])
     forced = {k: rep["nudges"][g] for g, ks in GROUP_PARAMS.items() if g in rep["nudges"] for k in ks}
-    steps_of = {k: ((0.8, 0.9) if forced.get(k) == "late" else (1.1, 1.25) if forced.get(k) == "small" else STEPS)
-                for k in TUNABLE}
-    best, best_p = (None, cur) if forced else (base, cur)
-    for steps in itertools.product(*(steps_of[k] for k in TUNABLE)):
-        p = {k: round(min(max(cur[k] * s, LIMITS[k][0]), LIMITS[k][1]), 2) for k, s in zip(TUNABLE, steps)}
-        res = sim.run(p)
-        if res["fired"] < MIN_FIRED or res["per_item_day"] > MAX_PER_ITEM_DAY:
-            continue
-        if best is None or res["f"] > best["f"] + 1e-9 or (
-                math.isclose(res["f"], best["f"]) and res["fired"] < best["fired"]):
-            best, best_p = res, p
-    best = best or base
-    rep.update({"best": best, "new": best_p})
-    changed = best_p != cur and (bool(forced) or best["f"] >= base["f"] + MIN_GAIN)
+    active = {k for g, ks in GROUP_PARAMS.items() if g in new_enabled for k in ks}
+    steps_of = {k: ((1.0,) if k not in active else (0.8, 0.9) if forced.get(k) == "late"
+                    else (1.1, 1.25) if forced.get(k) == "small" else STEPS) for k in TUNABLE}
+    start = sim.run(cur, new_enabled)
+    pushed = bool(forced.keys() & active)
+    results = [(sim.run(p, new_enabled), p) for p in _grid(cur, steps_of)]
+    ok = [(r, p) for r, p in results if r["fired"] >= MIN_FIRED and r["per_item_day"] <= MAX_PER_ITEM_DAY]
+    if ok:
+        best, best_p = max(ok, key=lambda x: (x[0]["f"], -x[0]["fired"]))
+        if not pushed and best["f"] < start["f"] + MIN_GAIN and start["per_item_day"] <= MAX_PER_ITEM_DAY:
+            best, best_p = start, cur   # anlamlı kazanç yok ve mevcut ayar sınırda: dokunma
+    else:  # hiçbir kombinasyon alarm sınırını tutturamadı: en az alarm üreteni seç (gürültüyü azalt)
+        best, best_p = min(results, key=lambda x: (x[0]["per_item_day"], -x[0]["f"]))
+    rep.update({"best": best, "new": best_p, "start": start, "enabled_new": sorted(new_enabled)})
+    changed = best_p != cur or new_enabled != enabled
     if changed and apply:
-        save_config(best_p, cfg["version"] + 1)
+        newp = {**params, **best_p, **{f"ON_{t}": int(t in new_enabled) for t in TYPES}}
+        save_config(newp, cfg["version"] + 1)
         rep["applied"] = True
         rep["version"] = cfg["version"] + 1
-    elif not changed:
-        rep["new"] = cur
+    # Mesajlarda kullanılacak tür istatistikleri (ör. ani hareket sonrası geri dönüş oranı)
+    if apply:
+        try:
+            set_kv("stats", {t: {**s, "sert_base": base_line["sert"], "def": defs[t],
+                                 "base": base_line[defs[t]]} for t, s in best["per_type"].items()})
+        except Exception as ex:  # noqa: BLE001
+            log.warning("Tür istatistikleri kaydedilemedi: %s", ex)
     return rep
+
+
+def set_enabled(typ: str, on: bool) -> int:
+    """Bir alarm türünü elle aç/kapa (yeni ayar sürümü olarak). Döner: yeni sürüm."""
+    cfg = get_config(force=True)
+    params = {**cfg["params"], f"ON_{typ}": int(on)}
+    save_config(params, cfg["version"] + 1)
+    return cfg["version"] + 1
 
 
 # ---------------- Raporlar ----------------
@@ -760,14 +948,17 @@ def daily_text(items: list[str]) -> str | None:
              (" (" + ", ".join(f"{KIND_TR.get(k, k)} {n}" for k, n in by_kind.items()) + ")" if by_kind else "") +
              f" · eşiğe yaklaşan aday: {len(cands)}")
     L.append("")
-    L.append("<b>İşe yaradı mı?</b> (gönderilen / karşılaştırma için tüm adaylar)")
-    for name, (desc, _) in DEFINITIONS.items():
-        s = [label(r, name) for r in sent]
-        s = [x for x in s if x is not None]
-        c = [label(r, name) for r in cands]
-        c = [x for x in c if x is not None]
-        if s or c:
-            L.append(f"• {desc}: {_pct(sum(s), len(s))} ({sum(s)}/{len(s)}) · adaylarda {_pct(sum(c), len(c))}")
+    L.append("<b>İşe yaradı mı?</b> (her tür kendi amacıyla; parantezde rastgele anlardaki oran)")
+    bl = baseline()
+    for t in TYPES:
+        d = TYPE_DEF[t]
+        s = [x for x in (label(r, d) for r in sent if group_of(r["kind"]) == t) if x is not None]
+        if s:
+            L.append(f"• {TYPE_TR[t]}: {DEF_SHORT[d]} {sum(s)}/{len(s)} ({_pct(sum(s), len(s))}; rastgele "
+                     f"%{bl[d] * 100:.0f})")
+    pending = sum(1 for r in sent if r.get("ret4h") is None)
+    if pending:
+        L.append(f"• {pending} alarmın sonucu henüz ölçülmedi (4 saat dolmadı)")
     ids = {int(r["id"]) for r in sent}
     v = [x for x in _votes() if int(x["event_id"]) in ids]
     if v:
@@ -800,26 +991,60 @@ def reasons_lines(summary: dict) -> list[str]:
 REASONS_TR = {code: text.split(" ", 1)[1] for code, text in REASONS.values()}
 
 
+DEF_SHORT = {"sert": "sert hareket", "devam": "doğru yön", "trend": "24 saatlik trend", "donus": "ters dönüş"}
+
+
+def type_line(t: str, s: dict, defn: str, base: float, on: bool) -> str:
+    """Bir alarm türünün özeti: isabet kendi tanımıyla ve rastgeleye göre kat."""
+    if not s or not s.get("n"):
+        return f"{TYPE_TR[t]} — {'açık' if on else 'kapalı'} · alarm yok"
+    lift = s["hit"] / max(base, 1e-6)
+    mark = "✅" if lift >= ENABLE_LIFT else "➖" if lift >= DISABLE_LIFT else "❌"
+    return (f"{mark} {TYPE_TR[t]} — {'<b>açık</b>' if on else 'kapalı (gölgede ölçülüyor)'} · {s['n']} alarm · "
+            f"{DEF_SHORT[defn]} %{s['hit'] * 100:.0f} (rastgele %{base * 100:.0f} → <b>{lift:.1f}x</b>)"
+            + (f" · ters %{s['ters'] * 100:.0f}" if defn in ("devam", "trend") or t == "fast" else ""))
+
+
 def weekly_text(rep: dict, ai_text: str | None = None) -> str:
+    import html
     L = ["<b>🧪 Haftalık alarm ayarı</b>"]
     if rep["status"] == "nodata":
         L.append("Henüz kayıt yok. Alarmlar çalıştıkça veri birikecek.")
         return "\n".join(L)
-    b, n = rep["base"], rep["best"]
-    L.append(f"Hedef tanım: <b>{DEFINITIONS[rep['definition']][0]}</b> — {rep['why']}")
-    L.append(f"Veri: {rep['data_days']:.1f} gün, {rep['n_rows']} ölçülmüş olay")
+    bl, defs = rep["baseline"], rep["defs"]
+    L.append(f"Veri: {rep['data_days']:.1f} gün, {rep['n_rows']} ölçülmüş olay · rastgele anlarda: sert hareket "
+             f"%{bl['sert'] * 100:.0f}, doğru yön %{bl['devam'] * 100:.0f}")
     if rep["status"] == "waiting":
         L.append(f"⏳ Ayar için en az {MIN_DATA_DAYS} günlük veri gerekiyor; şimdilik sadece ölçüyorum.")
-    L.append(f"Mevcut ayar (v{rep['version'] - (1 if rep['applied'] else 0)}): {b['fired']} alarm, isabet "
-             f"%{b['precision'] * 100:.0f}, büyük hareketleri yakalama %{b['recall'] * 100:.0f}")
+    L.append("")
+    L.append(f"<b>Alarm türleri</b> (mevcut eşiklerle, son {TUNE_DAYS} gün; her tür kendi amacıyla ölçülür)")
+    on_now = set(rep.get("enabled_new", rep["enabled"]))
+    for t in TYPES:
+        d = defs[t][0]
+        L.append(type_line(t, rep["base"]["per_type"].get(t), d, bl[d], t in set(rep["enabled"])))
+        if t in rep.get("toggles", {}):
+            how, lift = rep["toggles"][t]
+            L.append(f"   → <b>{'AÇILDI' if how == 'on' else 'KAPATILDI'}</b> (rastgeleye göre {lift:.1f}x; "
+                     f"açma ≥{ENABLE_LIFT}x, kapama <{DISABLE_LIFT}x)")
+    b, n = rep["base"], rep["best"]
+    L.append("")
+    L.append(f"Mevcut ayar (v{rep['version'] - (1 if rep['applied'] else 0)}): açık türlerle {b['fired']} alarm "
+             f"(coin başına günde {b['per_item_day']:.1f}), isabet %{b['precision'] * 100:.0f}, "
+             f"{b['moves']} büyük hareketin {b['caught']}'inde alarm vardı")
     if rep["applied"]:
-        L.append(f"✅ <b>Yeni ayar uygulandı (v{rep['version']})</b>: {n['fired']} alarm, isabet "
-                 f"%{n['precision'] * 100:.0f}, yakalama %{n['recall'] * 100:.0f}")
+        L.append(f"✅ <b>Yeni ayar uygulandı (v{rep['version']})</b>: {n['fired']} alarm (coin başına günde "
+                 f"{n['per_item_day']:.1f}), isabet %{n['precision'] * 100:.0f}, büyük hareket yakalama "
+                 f"{n['caught']}/{n['moves']}")
         for k in TUNABLE:
             if rep["new"][k] != rep["cur"][k]:
                 L.append(f"• {NAMES[k]}: {rep['cur'][k]:g} → <b>{rep['new'][k]:g}</b>")
+        if on_now != set(rep["enabled"]):
+            L.append("• Açık türler: " + ", ".join(TYPE_TR[t] for t in TYPES if t in on_now))
     elif rep["status"] == "ok":
         L.append("➖ Daha iyi bir ayar bulunamadı (fark anlamlı değil); mevcut eşikler korunuyor.")
+    votes_note = [f"{TYPE_TR[t]}: {why}" for t, (_, why) in defs.items() if "örtüşüyor" in why]
+    if votes_note:
+        L.append("Oylarına göre seçilen hedefler: " + "; ".join(votes_note))
     if rep.get("reasons"):
         L.append("")
         L.append("<b>👎 Geri bildirimlerin (14 gün)</b>")
@@ -831,53 +1056,72 @@ def weekly_text(rep: dict, ai_text: str | None = None) -> str:
     if ai_text:
         L.append("")
         L.append("<b>🤖 Yapay zekâ değerlendirmesi</b>")
-        import html
         L.append(html.escape(ai_text))
     L.append("")
-    L.append("<i>Simülasyon geçmiş verinin yaklaşık bir tekrarıdır; her eşik turda en fazla %25 değişir, "
-             "kötü çıkan değişiklik sonraki hafta geri alınabilir.</i>")
+    L.append("<i>✅ rastgeleden ≥1.5 kat iyi · ➖ biraz iyi · ❌ rastgele düzeyinde. Simülasyon geçmişin yaklaşık "
+             "tekrarıdır; her eşik turda en fazla %25 değişir. Hedef: az ama işe yarayan alarm "
+             f"(coin başına günde en fazla {MAX_PER_ITEM_DAY:g}).</i>")
     return "\n".join(L)
 
 
 def ai_prompt(rep: dict) -> str | None:
-    """Gemini'ye gönderilecek özet: başarısız alarmların türe/saate/varlığa göre dağılımı."""
+    """Gemini'ye gönderilecek özet: türlerin rastgeleye göre performansı, varlık/saat kırılımı, geri bildirim."""
     if rep["status"] == "nodata" or not rep.get("n_rows"):
         return None
-    rows = _prepare(_events(_now() - timedelta(days=TUNE_DAYS)), rep["definition"])
-    sent = [r for r in rows if r.get("sent")]
+    bl, defs = rep["baseline"], rep["defs"]
+    rows = _prepare(_events(_now() - timedelta(days=TUNE_DAYS)))
+    sent = [r for r in rows if r.get("sent") and group_of(r["kind"]) in TYPES]
+    for r in sent:
+        r["_lab"] = bool(label(r, defs[group_of(r["kind"])][0]))
 
     def breakdown(key):
         g = {}
         for r in sent:
-            k = key(r)
-            a = g.setdefault(k, [0, 0])
+            a = g.setdefault(key(r), [0, 0])
             a[0] += 1
             a[1] += int(r["_lab"])
-        return ", ".join(f"{k}: {h}/{n}" for k, (n, h) in sorted(g.items(), key=lambda x: -x[1][0])[:8])
+        return ", ".join(f"{k}: {h}/{n}" for k, (n, h) in sorted(g.items(), key=lambda x: -x[1][0])[:8]) or "yok"
 
+    lines = []
+    for t in TYPES:
+        s = rep["base"]["per_type"].get(t) or {}
+        d = defs[t][0]
+        if s.get("n"):
+            lines.append(f"- {TYPE_TR[t]} ({'açık' if t in rep['enabled'] else 'kapalı'}): {s['n']} alarm, ölçüt "
+                         f"'{DEF_SHORT[d]}' %{s['hit'] * 100:.0f}, rastgele %{bl[d] * 100:.0f} "
+                         f"(kat {s['hit'] / max(bl[d], 1e-6):.2f}), ters giden %{s['ters'] * 100:.0f}")
+    b = rep["base"]
     stats = [
-        f"Hedef tanım: {DEFINITIONS[rep['definition']][0]}",
-        f"Mevcut eşikler: {rep['cur']}",
-        f"Mevcut ayar simülasyonu: {rep['base']}",
-        f"En iyi bulunan: {rep['new']} -> {rep['best']} (uygulandı: {rep['applied']})",
-        f"Gönderilen alarmlar türe göre (isabet/toplam): {breakdown(lambda r: KIND_TR.get(r['kind'], r['kind']))}",
-        f"Varlığa göre: {breakdown(lambda r: r['item'])}",
+        "Alarm türleri (simülasyon, mevcut eşikler):", *lines,
+        f"Açık türlerle coin başına günde {b['per_item_day']:.2f} alarm; {b['moves']} ayrı büyük hareketin "
+        f"{b['caught']}'inde alarm vardı.",
+        f"Bu hafta yapılan değişiklik: eşikler {rep['cur']} -> {rep['new']}, tür aç/kapa {rep.get('toggles') or 'yok'}",
+        f"Gerçekten gönderilen alarmlar (isabet/toplam) varlığa göre: {breakdown(lambda r: r['item'])}",
         f"Saate göre (TSİ): {breakdown(lambda r: int(r.get('hour') or 0))}",
-        f"Hacim katı 4-6 / 6+ : {breakdown(lambda r: '6+' if (r['vol_x'] or 0) >= 6 else '<6')}",
-        f"Tanımların oylarla örtüşmesi: {rep['agreement']}",
-        f"Kullanıcının 👎 sebepleri (grup: sebep sayısı; late=geç kaldı, rev=ters yöne gitti, "
-        f"small=hareket küçük kaldı, mute=ilgilendirmiyor): {rep.get('reasons') or 'yok'}",
+        f"Kullanıcının 👎 sebepleri (late=geç kaldı, rev=ters gitti, small=küçük kaldı, mute=ilgilendirmiyor): "
+        f"{rep.get('reasons') or 'yok'}",
     ]
-    return ("Bir kripto/BIST Telegram alarm botunun son 2 haftalık alarm performansı aşağıda. "
-            "Türkçe, en fazla 6 cümleyle: hangi alarmlar işe yaramadı, olası nedeni ne (saat, varlık, tür), "
-            "eşiklerde veya kuralda ne denenebilir? Sadece verilen sayılara dayan, sayı uydurma, düz metin yaz.\n\n"
-            + "\n".join(stats))
+    return ("Bir kripto/BIST Telegram alarm botunun son 2 haftalık alarm performansı aşağıda. Her alarm türü kendi "
+            "amacıyla ölçülüyor ve rastgele anlarla kıyaslanıyor (kat 1.0 = rastgele kadar, işe yaramıyor). "
+            "Türkçe, en fazla 6 cümle, düz metin: hangi türler gerçekten işe yarıyor, hangileri rastgele düzeyinde, "
+            "olası nedeni ne, kuralda ne denenebilir? Kurallar: sadece verilen sayılara dayan, sayı uydurma; "
+            "küçük örneklemleri (10'dan az alarm) kesin sonuç gibi yorumlama; alarm sayısını ARTIRMAYI önerme — "
+            "kullanıcı az ama işe yarayan alarm istiyor.\n\n" + "\n".join(stats))
 
 
 def status_text() -> str:
     """/alarmkarne: mevcut ayar, son 7 günün özeti, son ayar turu."""
     cfg = get_config(force=True)
     L = [f"<b>📒 Alarm öğrenme durumu</b> (ayar v{cfg['version']})"]
+    stats, bl = get_kv("stats") or {}, baseline()
+    L.append("<b>Alarm türleri</b> (son haftalık ölçüm; /alarm tur ile elle aç/kapa)")
+    for t in TYPES:
+        on = bool(int(cfg["params"].get(f"ON_{t}", 1)))
+        s = stats.get(t)
+        d = (s or {}).get("def", TYPE_DEF[t])
+        L.append(type_line(t, s, d, bl[d], on) if s else f"{TYPE_TR[t]} — {'açık' if on else 'kapalı'} · "
+                 "henüz ölçülmedi (/alarmkarne gecmis)")
+    L.append("<b>Eşikler</b>")
     for k in TUNABLE:
         L.append(f"• {NAMES[k]}: <b>{float(cfg['params'][k]):g}</b>")
     try:
@@ -891,10 +1135,11 @@ def status_text() -> str:
     measured = [r for r in sent if r.get("stage") and int(r["stage"]) >= 1]
     L.append("")
     L.append(f"Son 7 gün: {len(rows)} kayıt, {len(sent)} gönderilen alarm, {len(measured)}'i ölçüldü")
-    for name, (desc, _) in DEFINITIONS.items():
-        s = [x for x in (label(r, name) for r in measured) if x is not None]
+    for t in TYPES:
+        d = TYPE_DEF[t]
+        s = [x for x in (label(r, d) for r in measured if group_of(r["kind"]) == t) if x is not None]
         if s:
-            L.append(f"• {desc}: {_pct(sum(s), len(s))} ({sum(s)}/{len(s)})")
+            L.append(f"• {TYPE_TR[t]}: {DEF_SHORT[d]} {sum(s)}/{len(s)} (rastgele %{bl[d] * 100:.0f})")
     votes = _votes()
     L.append(f"Toplam oy: {len(votes)} (hedef tanımı seçmek için {MIN_VOTES} gerekli)")
     rs = reason_summary()
@@ -918,7 +1163,8 @@ def status_text() -> str:
 
 def save_run(rep: dict, ai_text: str | None):
     try:
-        store.insert("tune_runs", {"at": _iso(_now()), "definition": rep.get("definition"),
+        store.insert("tune_runs", {"at": _iso(_now()),
+                                   "definition": json.dumps({t: d for t, (d, _) in rep.get("defs", {}).items()}),
                                    "old_params": json.dumps(rep.get("cur")), "new_params": json.dumps(rep.get("new")),
                                    "applied": bool(rep.get("applied")),
                                    "metrics": json.dumps({"base": rep.get("base"), "best": rep.get("best")}),
