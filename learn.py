@@ -681,6 +681,8 @@ class Sim:
         self.ts = np.array([r["_ts"] for r in rows])
         self.item = np.array([r["item"] for r in rows])
         self.floor15, self.floor1h = P["FLOOR_15M"], P["FLOOR_1H"]
+        self.after_fast = P["REV_AFTER_FAST"]
+        self.item_idx = {it: np.flatnonzero(self.item == it) for it in set(self.item.tolist())}
         self.n_days = max(len({r["_day"] for r in rows}), 1)
         self.n_items = max(len(set(self.item.tolist())), 1)
         # Türlerin beklediği yön
@@ -711,14 +713,25 @@ class Sim:
                 ends = np.r_[ts[cuts], ts[-1]]
                 self.moves += [(it, s, e) for s, e in zip(starts, ends)]
 
+    def _recent(self, fast: np.ndarray) -> np.ndarray:
+        """Her olay için: aynı varlıkta son REV_AFTER_FAST saat içinde (bu an dahil) ani hareket var mıydı."""
+        out = np.zeros(len(fast), dtype=bool)
+        for ix in self.item_idx.values():
+            t = self.ts[ix]
+            last = np.maximum.accumulate(np.where(fast[ix], t, -np.inf))
+            out[ix] = (t - last) <= self.after_fast * 3600
+        return out
+
     def masks(self, p: dict) -> dict:
         fast = ((self.az15 >= p["K15"]) & (self.ac15 >= self.floor15)) | \
                ((self.az1h >= p["K1H"]) & (self.ac1h >= self.floor1h))
+        rev = ~fast & (((self.rok > 0) & (self.zdd <= -p["REV_K"])) | ((self.rok < 0) & (self.zru >= p["REV_K"])))
+        if self.after_fast:
+            rev &= self._recent(fast)
         return {"fast": fast,
                 "volume": ~fast & (self.vx >= p["VOLUME_X"]) & (self.az15 >= p["VOLUME_K"]),
                 "trend": ~fast & self.tok & (self.az2h >= p["TREND_K"]),
-                "rev": ~fast & (((self.rok > 0) & (self.zdd <= -p["REV_K"])) |
-                                ((self.rok < 0) & (self.zru >= p["REV_K"])))}
+                "rev": rev}
 
     def run(self, p: dict, enabled=None) -> dict:
         """Skor yalnız açık türlerden; tür bazında istatistik (kapalılar = gölge) hepsi için."""

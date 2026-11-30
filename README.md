@@ -109,7 +109,7 @@ Hisseler kodla ya da şirket adıyla bulunur (`aselsan` → `ASELS`).
 | Alarm | Başlangıçta | Koşul | Tekrar |
 |---|---|---|---|
 | 🚨 Ani düşüş / 🚀 ani yükseliş | **açık** | 15 dk'da varlığın normal 15 dk hareketinin **10 katı** veya 1 saatte normalin **10 katı** (en az ±%0.8 / ±%1.2). BIST'te ayrıca gün içi ±%4 (günde bir). Mesajda son ölçümden "geri döndü / devam etti" oranı yazar | 2 saatte bir |
-| 🔄 Dip / tepe dönüşü | **açık** | Son 4 saatin zirvesinden düşüş (dibinden yükseliş) normalin **4 katı**, 15 dk RSI ≤ 25 (≥ 75), son 1 saatte hacim normalin ≥ 3 katına çıkıp zirvesinin %60'ının altına sönmüş, fiyat son 1 saatin dibinden (tepesinden) ≥ 1 tipik 15 dk hareket kadar dönmüş. Mesajda **geçersizlik seviyesi** (o dip/tepe) ve geçmiş test sonucu yazar | 4 saatte bir |
+| 🔄 Dip / tepe dönüşü | **açık** | **Son 4 saatte ani hareket olduysa** (aşağıdaki test) ve: son 4 saatin zirvesinden düşüş (dibinden yükseliş) normalin **4 katı**, 15 dk RSI ≤ 25 (≥ 75), son 1 saatte hacim normalin ≥ 3 katına çıkıp zirvesinin %60'ının altına sönmüş, fiyat son 1 saatin dibinden (tepesinden) ≥ 1 tipik 15 dk hareket kadar dönmüş. Mesajda **geçersizlik seviyesi** (o dip/tepe) ve geçmiş test sonucu yazar | 4 saatte bir |
 | 📈 Trend başlangıcı | kapalı (gölgede ölçülür) | 2 saatte normalin **4 katı**, son 1 saatte de aynı yönde sürüyor, son 2 saatin hacmi normalin 1.3 katı, 15 dk ADX ≥ 20 ve yükseliyor | 4 saatte bir |
 | 📊 Yüksek hacim | kapalı (gölgede ölçülür) | Son 15 dk hacmi **o saatin normalinin** 4 katı **ve** fiyat 15 dk'da normalin en az 4 katı oynamış (aynı anda ani hareket alarmı varsa ayrıca gönderilmez) | 2 saatte bir |
 | 🔔 Teknik sinyal | Günlük SAR trend dönüşü, RSI 30'un altına / 70'in üstüne geçiş | Günde bir |
@@ -157,9 +157,41 @@ Hacim ve dönüş filtreleri basit "aşırı satım" kuralına göre belirgin fa
 alarmının sonucu düşen piyasada ölçüldüğü için iyimser olabilir. Eşik (REV_K) öğrenme döngüsünde haftalık ayarlanır;
 dönüş alarmlarında başarı "devam" tanımıyla ölçülür (alarmın beklediği yöne gitti mi).
 
-**Trend başlangıcı neden var?** Alarm karnesinde kaçırılan büyük hareketlerin çoğu 15 dakikalık patlamalar değil, 2-4 saate
-yayılan istikrarlı hareketlerdi. Geçmişin yeniden oynatılmasında (BTC+SOL+THYAO, 14 gün) trend alarmlarından sonra 4 saatte
-sert hareket oranı %79, 24 saatte aynı yönde güçlü trend %43 çıktı; sıradan anlarda bu oranlar %46 ve %32 (küçük örneklem).
+**Ani hareket → dönüş (01.12.2026, 16 coin, 13'ü 14 gün + 3'ü 30 gün).** Ani hareketlerin çoğu geri döndüğü için ani
+hareketi dönüşe bağlayan varyantlar denendi ("önce ters" = dönüşten önce fiyatın en fazla ne kadar ters gittiği):
+
+| Kural | Alarm | Doğru yön | Ters | Ort. | Önce ters (medyan) |
+|---|---|---|---|---|---|
+| Rastgele | 3440 | %24 | %24 | -0.01x | -1.02x |
+| Ani hareketin kendisini dönüş saymak | 151 | %42 | %36 | +0.01x | -2.41x |
+| Ani hareket + dipten sekme + hacim sönmüş | 151 | %36 | %32 | +0.13x | -1.79x |
+| … + RSI ≤ 30 | 98 | %51 | %26 | +0.86x | -1.88x |
+| Mevcut dönüş kuralı (tümü) | 144 | %42 | %17 | +0.70x | -1.36x |
+| ↳ **son 4 saatte ani hareket VAR** | 62 | **%58** | %21 | **+1.33x** | -1.98x |
+| ↳ son 4 saatte ani hareket YOK | 82 | %30 | %13 | +0.22x | -0.98x |
+
+Yeni bir alarm gerekmedi: "+ RSI ≤ 30" sinyallerinin %66'sı zaten mevcut dönüş alarmıyla çakışıyordu, kalan yeni
+sinyaller rastgele düzeyindeydi (%39 / %39). Asıl bulgu, dönüş alarmının **önünde ani hareket varken** çok daha güvenilir
+olması (iki yarıda %62 ve %57). Bu yüzden dönüş alarmı artık yalnız son 4 saatte ani hareket olduysa gönderilir
+(`REV_AFTER_FAST`); diğerleri gölgede ölçülür. Bedeli: dönüşten önce fiyat daha fazla ters gidebiliyor (medyan ~2x tipik
+4 saatlik hareket) — mesaj geçersizlik seviyesini bu yüzden verir.
+
+**Trend başlangıcı neden kapalı?** Kaçırılan büyük hareketler 2-4 saate yayıldığı için eklendi, ama denetimde rastgele
+düzeyinde çıktı (geç çalışıyor). Yeniden tasarım denendi (01.12.2026), hiçbiri işe yaramadı:
+
+| Kural | Ölçek | Doğru yön | Ters | Ort. |
+|---|---|---|---|---|
+| Rastgele | 4 saat | %24 | %23 | +0.03x |
+| Mevcut kural | 4 saat | %24 | %45 | -0.51x |
+| 12 saatlik kırılım + hacim (± ADX yükseliyor) | 4 saat | %17–19 | %41–43 | -0.7x |
+| Sıkışma (dar Bollinger) sonrası 4 saatlik kırılım | 4 saat | %16 | %30 | -0.29x |
+| Erken ivme (1 saatte 3x, mumlar aynı yönde, hareket yeni) | 4 saat | %19 | %34 | -0.38x |
+| Rastgele | 7 gün | %25 | %24 | +0.01x |
+| 20 / 55 günlük kırılım + hacim (15 coin, 2.5 yıl) | 7 gün | %30–32 | %26–28 | +0.2x (bir yarıda ~0, diğerinde +0.4–0.7) |
+
+Gün içi ölçekte hareketler bu coinlerde devam etmek yerine **geri dönüyor** (ani hareket ve dönüş alarmlarının işe
+yaramasının nedeni de bu). Günlük kırılımların küçük bir kenarı var ama dönemden döneme değişiyor. Bu yüzden trend
+alarmı kapalı ve gölgede kalır; piyasa trendli bir döneme girip rastgeleden 1.5 kat iyi çıkarsa kendiliğinden açılır.
 
 **Hacim alarmının mantığı:** "Normal" hacim, o 15 dakikalık saat diliminin son ~10 gündeki medyanı ile son 24 saatin
 medyanından büyüğüdür. Böylece ABD borsasının açılışı (16:30) veya BIST açılış/kapanış seansı gibi her gün tekrarlanan

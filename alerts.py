@@ -44,12 +44,14 @@ REV_RSI = 25.0      # dönüş: 15 dk RSI ≤ 25 (dip) / ≥ 75 (tepe)
 REV_VOL = 3.0       # dönüş: son 1 saatte hacim normalin en az 3 katına çıkmış (satış/alış zirvesi)...
 REV_FADE = 0.6      # ...ve şimdi o zirvenin %60'ının altına inmiş (baskı sönüyor)
 REV_BOUNCE = 1.0    # dönüş: son 1 saatin dibinden (tepesinden) en az 1 tipik 15 dk hareket kadar dönmüş
+REV_AFTER_FAST = 4  # dönüş alarmı yalnız son 4 saatte ani hareket olduysa gönderilir (0 = şart yok).
+                    # 16 coin testi (01.12.2026): ani hareket sonrası dönüşlerde doğru yön %58 / ters %21
+                    # (+1.33x); ani hareket olmadan %30 / %13 (+0.22x); rastgele %24 / %24.
 BIST_DAY = 4.0      # BIST: önceki kapanışa göre ±% gün içi değişim (günde bir)
-# Dönüş alarmı mesajındaki geçmiş test özeti (BTC/ETH/SOL/DOGE/PEPE, 26.10–25.11.2026; "belirgin" = tipik 4s hareket kadar)
-REV_HIST_DIP = ("Geçmiş test (30 gün, 5 coin): 100 dip alarmından 43'ünde fiyat 4 saatte belirgin yükseldi "
-                "(rastgele anlarda 23), 35'inde düşüş sürdü. Riskli; geçersizlik seviyesine dikkat.")
-REV_HIST_TOP = ("Geçmiş test (30 gün, 5 coin): 100 tepe alarmından 70'inde fiyat 4 saatte belirgin düştü "
-                "(rastgele anlarda 29). Örneklem küçük (27 alarm) ve düşen piyasada ölçüldü.")
+# Dönüş alarmı mesajındaki geçmiş test özeti (16 coin, 15.11–30.11.2026; "belirgin" = tipik 4s hareket kadar)
+REV_HIST = ("Geçmiş test (16 coin, 62 alarm): ani hareket sonrası dönüş alarmlarının %58'inde fiyat 4 saatte "
+            "belirgin döndü (rastgele %24), %21'inde ters gitti. Dönüşten önce fiyat çoğu zaman biraz daha "
+            "ters gidebilir; geçersizlik seviyesine dikkat.")
 PROFILE_TTL = 3600  # hacim profili ve tipik hareket önbelleği (sn)
 COOLDOWN_FAST = 2 * 3600    # ani hareket / hacim alarmı tekrar süresi (sn)
 COOLDOWN_TREND = 4 * 3600   # trend alarmı tekrar süresi
@@ -72,7 +74,7 @@ _profiles: dict[str, tuple[float, object]] = {}
 def params() -> dict:
     """Karar için kullanılan tüm eşikler (ayarlananlar + sabitler)."""
     names = TUNABLE + ("FLOOR_15M", "FLOOR_1H", "TREND_VOL", "TREND_ADX", "REV_RSI", "REV_VOL", "REV_FADE",
-                       "REV_BOUNCE")
+                       "REV_BOUNCE", "REV_AFTER_FAST")
     return {k: float(globals()[k]) for k in names}
 
 
@@ -221,9 +223,23 @@ def classify(r, P: dict) -> list[tuple[str, str]]:
     if abs(_g(r, "z2h")) >= P["TREND_K"] and trend_ok(r, P):
         out.append(("trend", "trend_up" if c2h > 0 else "trend_down"))
     d = rev_ok(r, P)
-    if (d > 0 and _g(r, "zdd") <= -P["REV_K"]) or (d < 0 and _g(r, "zru") >= P["REV_K"]):
+    if ((d > 0 and _g(r, "zdd") <= -P["REV_K"]) or (d < 0 and _g(r, "zru") >= P["REV_K"])) and \
+            (not P["REV_AFTER_FAST"] or _g(r, "fast_recent")):
         out.append(("rev", "rev_up" if d > 0 else "rev_down"))
     return out
+
+
+def fast_mask(f: pd.DataFrame, P: dict) -> pd.Series:
+    """Ölçüm tablosunda ani hareket koşulunu sağlayan satırlar (classify'daki 'fast' ile aynı)."""
+    return (((f["z15"].abs() >= P["K15"]) & (f["ch15"].abs() >= P["FLOOR_15M"]))
+            | ((f["z1h"].abs() >= P["K1H"]) & (f["ch1h"].abs() >= P["FLOOR_1H"])))
+
+
+def add_fast_context(f: pd.DataFrame, P: dict) -> pd.DataFrame:
+    """fast_recent: son REV_AFTER_FAST saat içinde (bu an dahil) ani hareket oldu mu."""
+    hours = P["REV_AFTER_FAST"] or 4
+    f["fast_recent"] = fast_mask(f, P).astype(float).rolling(f"{int(hours)}h").max().fillna(0).astype(bool)
+    return f
 
 
 def near(r, P: dict, f: float = 0.5) -> bool:
@@ -262,7 +278,7 @@ def _live_metrics(item: str, df5: pd.DataFrame, is_bist: bool, fetch15) -> dict:
     if prof:
         slots = pd.Series([_slot(t) for t in df5.index], index=df5.index).shift(3)
         tod = slots.map(prof["vol"]).astype(float)
-    m = metrics_frame(df5, typ, tod, session_only=is_bist).iloc[-1].to_dict()
+    m = add_fast_context(metrics_frame(df5, typ, tod, session_only=is_bist), params()).iloc[-1].to_dict()
     m["price"] = float(m["price"])
     return m
 
@@ -379,18 +395,19 @@ def check_symbol(item: str, report: bool = False) -> list[str]:
     if "rev" in sig and _due(code, "rev", COOLDOWN_TREND):
         dip = sig["rev"] == "rev_up"
         ext = m["lo1"] if dip else m["hi1"]
-        hist = (REV_HIST_DIP if dip else REV_HIST_TOP)
         drop = m["zdd"] * m["t2h"] if dip else m["zru"] * m["t2h"]
         turn = (m["price"] / ext - 1) * 100
         msgs.append(_alert(
             f"{'🔄🟢 DİP DÖNÜŞÜ ADAYI' if dip else '🔄🔴 TEPE DÖNÜŞÜ ADAYI'} — {head}\n"
+            + (f"Son saatlerdeki ani {'düşüşün' if dip else 'yükselişin'} ardından dönüş başladı.\n"
+               if P["REV_AFTER_FAST"] else "") +
             f"Son 4 saatte {'zirveden' if dip else 'dipten'} <b>{drop:+.2f}%</b> "
             f"(normalin {abs(m['zdd'] if dip else m['zru']):.1f} katı) · 15 dk RSI {m['rsi15']:.0f}\n"
             f"{'Satış' if dip else 'Alış'} hacmi zirve yaptı (normalin {m['volpk']:.1f} katı), şimdi söndü "
             f"({m['vol_x']:.1f} katı) · {'dipten' if dip else 'tepeden'} {turn:+.2f}% döndü\n"
             f"❗ Geçersizlik: fiyat {fmt_price(ext)} {'altına inerse' if dip else 'üstüne çıkarsa'} dönüş bozulur."
             + _levels_line(daily, m["price"]) +
-            f"\n<i>{hist}</i>\n👉 {cmd}", item, sig["rev"], m, day_ch))
+            f"\n<i>{REV_HIST}</i>\n👉 {cmd}", item, sig["rev"], m, day_ch))
     if not msgs:  # eşiğe yaklaşan ama alarm olmayan olay: öğrenme için kaydet
         import learn
         learn.maybe_log_candidate(item, m, day_ch)
