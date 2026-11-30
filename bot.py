@@ -752,13 +752,31 @@ def vote_keyboard(event_id: int, chosen: int | None = None) -> InlineKeyboardMar
 
 
 async def send_html(bot, chat: int, text: str, markup=None):
+    """HTML mesaj gönderir; son gönderilen mesajı döndürür (hata olursa None)."""
+    sent = None
     try:
         parts = chunks(text)
         for i, part in enumerate(parts):
-            await bot.send_message(chat, part, parse_mode="HTML", disable_web_page_preview=True,
-                                   reply_markup=markup if i == len(parts) - 1 else None)
+            sent = await bot.send_message(chat, part, parse_mode="HTML", disable_web_page_preview=True,
+                                          reply_markup=markup if i == len(parts) - 1 else None)
     except Exception as ex:  # noqa: BLE001
         log.warning("Mesaj gönderilemedi (%s): %s", chat, ex)
+    return sent
+
+
+# Gemini "olası neden" açıklaması eklenen alarm türleri (teknik sinyal / vadeli işlem hariç)
+EXPLAIN_KINDS = {"drop", "pump", "day_drop", "day_pump", "rev_up", "rev_down", "volume", "trend_up", "trend_down"}
+
+
+async def explain_later(sent, m, markup):
+    """Alarm gönderildikten sonra Gemini'nin olası neden açıklamasını aynı mesaja ekler (alarm gecikmesin)."""
+    try:
+        why = await run(ai.explain_alert, m)
+        if why and sent:
+            await sent.edit_text(f"{m}\n\n🤖 <b>Olası neden:</b> {html.escape(why)}", parse_mode="HTML",
+                                 disable_web_page_preview=True, reply_markup=markup)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Alarm açıklaması eklenemedi: %s", ex)
 
 
 async def alert_job(context: ContextTypes.DEFAULT_TYPE):
@@ -778,7 +796,10 @@ async def alert_job(context: ContextTypes.DEFAULT_TYPE):
             # Aynı anda 3+ coin aynı yönde ani hareket → tek "piyasa geneli" mesajı
             for m in await run(alerts.bundle, mine):
                 eid = getattr(m, "event_id", None)
-                await send_html(context.bot, chat, m, vote_keyboard(eid) if eid else None)
+                markup = vote_keyboard(eid) if eid else None
+                sent = await send_html(context.bot, chat, m, markup)
+                if sent and ai.enabled() and getattr(m, "kind", "") in EXPLAIN_KINDS:
+                    context.application.create_task(explain_later(sent, m, markup))
     try:  # fiyat hedefleri (alarm kapalı olsa da hedef kuran haberdar olsun)
         for chat, m in await run(F.check_targets):
             await send_html(context.bot, chat, m)

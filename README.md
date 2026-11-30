@@ -14,7 +14,7 @@ Tamamen ücretsiz servislerle çalışır: Render (sunucu), Supabase (veritaban�
 | | Özellik | Açıklama |
 |---|---|---|
 | 📈 | **Teknik analiz** | 6 gösterge (Bollinger Bands, Parabolic SAR, RSI, Stochastic RSI, MACD, ADX), günlük + haftalık grafik, Türkçe yorum |
-| 🤖 | **Yapay zekâ yorumu** | Gemini (ücretsiz katman) göstergeleri, seviyeleri ve son haberleri okuyup akıcı Türkçe yorum yazar; anahtar yoksa kural tabanlı yorum |
+| 🤖 | **Yapay zekâ yorumu** | Gemini (ücretsiz katman) göstergeleri, seviyeleri ve son haberleri okuyup akıcı Türkçe yorum yazar; anahtar yoksa kural tabanlı yorum. Alarmlara da birkaç saniye sonra "olası neden" eklenir |
 | 🔮 | **Tahmin** | 1 hafta ve 1 ay için yön, hedef fiyat, ~%68 olasılıklı fiyat aralığı ve güven derecesi |
 | 🖼 | **Grafik görseli** | Mumlar, Bollinger bantları, SAR noktaları, destek/direnç çizgileri, RSI ve MACD panelleri |
 | ℹ️ | **Coin bilgi kartı** | Nedir / neden oluşturuldu (Türkçe çeviri), piyasa değeri, hacim, arz, zirve/dip, sıralama |
@@ -116,6 +116,16 @@ Hisseler kodla ya da şirket adıyla bulunur (`aselsan` → `ASELS`).
 | 🎯 Fiyat hedefi | `/hedef` ile kurulan seviye kırıldığında | Bir kez |
 
 İzlenen varlıklar: takip listesi + portföydekiler. BIST hisseleri yalnızca seans saatlerinde (hafta içi 10:00–18:10) kontrol edilir.
+
+**🤖 Olası neden (Gemini).** Ani hareket, dönüş, BIST gün içi, hacim ve trend alarmları (toplu mesajlar dahil) **önce
+hemen gönderilir**, ardından Gemini'nin kısa açıklaması birkaç saniye içinde aynı mesajın altına eklenir (alarm beklemez).
+Gemini'ye alarm metni (hareket, BTC satırı, seviyeler) ve **son 12 saatin haber başlıkları** verilir (coin: "<ad> kripto";
+piyasa geneli/BTC: ayrıca "kripto piyasası"; BIST: "<KOD> hisse"). Yalnız bu başlıklara dayanması, açıklayan bir haber
+yoksa "belirgin bir haber yok" deyip BTC bağlamına göre piyasa geneli / coine özgü yorumu yapması, neden uydurmaması
+istenir. Aynı alarm birden çok sohbete gidiyorsa tek çağrı yapılır (30 dk önbellek). Teknik sinyal ve vadeli işlem
+alarmlarına eklenmez. `GEMINI_API_KEY` yoksa ya da Gemini cevap vermezse alarm açıklamasız kalır.
+Not: açıklama eklenirken mesaj yeniden yazıldığı için, o birkaç saniyede verilen 👍/👎'nin işareti butonda görünmeyebilir
+(oy yine kaydedilmiştir).
 
 **BTC bağlamı ve toplu mesaj (altcoinler).** Altcoin alarmlarına aynı ölçekte BTC'nin ne yaptığı eklenir:
 "₿ BTC aynı 1 saat: -1.10% (normalin 3.5 katı) · piyasa geneli hareket" — BTC normalinin ≥3 katı aynı yönde ise
@@ -314,7 +324,7 @@ Süresi dolan tahmin saatlik olarak gerçek fiyatla karşılaştırılır:
 | `data.py` | Kripto (Binance/Bybit) ve BIST (Yahoo) mum verisi, SSL ayarları |
 | `coininfo.py` · `stockinfo.py` | Coin ve şirket bilgi kartları |
 | `market.py` | Piyasa havası, haberler, anlık fiyat |
-| `ai.py` | Gemini yapay zekâ yorumu (`python ai.py eth` ile terminalden test; 30 dk önbellek) |
+| `ai.py` | Gemini: analiz yorumu (`python ai.py eth` ile terminalden test; 30 dk önbellek), alarm "olası neden" açıklaması, haftalık alarm değerlendirmesi |
 | `translate.py` | Ücretsiz İngilizce → Türkçe çeviri |
 | `store.py` | Veri katmanı: Supabase REST (yoksa yerel `store.json`) |
 | `supabase_schema.sql` | Veritabanı tabloları (temel) |

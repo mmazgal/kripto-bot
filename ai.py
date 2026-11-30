@@ -9,6 +9,7 @@ import data  # noqa: F401  (SSL ayarları; requests'ten önce)
 import logging
 import os
 import re
+import threading
 import time
 
 import requests
@@ -139,6 +140,85 @@ def ask(prompt: str, max_chars: int = 1500) -> str | None:
             last_error = f"{model}: " + str(ex).replace(_key() or "\0", "***")
             log.warning("Gemini isteği başarısız: %s", last_error)
     return None
+
+
+# ---------------- Alarm için "olası neden" ----------------
+EXPLAIN_HOURS = 12        # bu kadar saatten eski haber başlıkları kullanılmaz
+_explain_cache: dict[str, tuple[float, str | None]] = {}
+_explain_lock = threading.Lock()
+_names: dict[str, str] = {}
+
+EXPLAIN_PROMPT = """Bir kripto/Borsa İstanbul alarm botu az önce şu alarmı gönderdi:
+---
+{alert}
+---
+Son {hours} saatteki ilgili haber başlıkları (en yeni önce):
+{news}
+
+Görev: Bu fiyat hareketinin OLASI nedenini Türkçe, en fazla 2 kısa cümleyle yaz (en fazla ~280 karakter).
+Kurallar:
+- YALNIZCA yukarıdaki başlıklara dayan. Hareketi açıklayan somut bir gelişme varsa onu (kaynağıyla) kısaca söyle.
+- Başlıklarda açıklayıcı bir gelişme yoksa bunu açıkça söyle: "Belirgin bir haber yok" de; alarmdaki BTC satırına göre
+  hareketin piyasa geneliyle birlikte mi yoksa coine özgü (teknik/likidite kaynaklı olabilir) mi göründüğünü ekle.
+- Neden uydurma, kesinlik iddia etme ("olabilir" de), yatırım tavsiyesi verme, yeni sayı yazma.
+- Düz metin: Markdown, emoji, başlık kullanma."""
+
+
+def _strip_tags(s: str) -> str:
+    return re.sub(r"<[^>]+>", "", s)
+
+
+def _coin_name(code: str) -> str:
+    """Haber araması için coinin adı (CoinGecko; bulunamazsa kod). Kalıcı önbellek."""
+    if code not in _names:
+        try:
+            from coininfo import find_coin
+            c = find_coin(code)
+            _names[code] = c["name"] if c else code
+        except Exception:  # noqa: BLE001
+            _names[code] = code
+    return _names[code]
+
+
+def _alert_news(item: str, market_wide: bool) -> list[str]:
+    import market
+    from datetime import datetime, timezone
+    if item.startswith("BIST:"):
+        queries = [f"{item.split(':', 1)[1]} hisse"]
+    elif item == "PIYASA":
+        queries = ["kripto piyasası", "Bitcoin"]
+    else:
+        queries = [f"{_coin_name(item)} kripto"] + (["kripto piyasası"] if market_wide or item == "BTC" else [])
+    now, out, seen = datetime.now(timezone.utc), [], set()
+    for q in queries:
+        for n in market.news(q, 6):
+            if not n.get("date") or (now - n["date"]).total_seconds() > EXPLAIN_HOURS * 3600 or n["title"] in seen:
+                continue
+            seen.add(n["title"])
+            hrs = (now - n["date"]).total_seconds() / 3600
+            age = f"{hrs * 60:.0f} dk önce" if hrs < 1 else f"{hrs:.0f} saat önce"
+            out.append(f"- {n['title']} ({n.get('source') or '?'}, {age})")
+    return out[:10]
+
+
+def explain_alert(msg) -> str | None:
+    """Alarm mesajı için kısa 'olası neden' (haber başlıklarına dayanarak). Kapalıysa/hata olursa None.
+    Aynı alarm birden çok sohbete gidiyorsa tek çağrı yapılır (kayıt numarasına göre önbellek)."""
+    if not enabled():
+        return None
+    key = str(getattr(msg, "event_id", None) or hash(str(msg)))
+    with _explain_lock:
+        hit = _explain_cache.get(key)
+        if hit and time.time() - hit[0] < 1800:
+            return hit[1]
+        text = _strip_tags(str(msg))
+        alert = "\n".join(l for l in text.split("\n") if not l.startswith(("👉", "Geçmiş test", "⚡")))
+        news = _alert_news(getattr(msg, "item", "") or "", "piyasa geneli" in text.lower())
+        why = ask(EXPLAIN_PROMPT.format(alert=alert, hours=EXPLAIN_HOURS,
+                                        news="\n".join(news) if news else "(son saatlerde ilgili haber bulunamadı)"),
+                  max_chars=320)
+        _explain_cache[key] = (time.time(), why)
+        return why
 
 
 def comment(ctx: dict, extra_lines: list[str] | None = None, news_titles: list[str] | None = None) -> str | None:
