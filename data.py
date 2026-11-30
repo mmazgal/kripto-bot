@@ -92,7 +92,7 @@ def get_klines_since(symbol: str, interval: str, start_ms: int, limit: int = 300
     except Exception as e:  # noqa: BLE001
         errors.append(f"Binance: {e}")
         try:
-            iv = {"1h": "60", "15m": "15", "5m": "5"}[interval]
+            iv = {"1h": "60", "15m": "15", "5m": "5", "1m": "1"}[interval]
             r = requests.get("https://api.bybit.com/v5/market/kline",
                              params={"category": "spot", "symbol": symbol, "interval": iv,
                                      "start": start_ms, "limit": min(limit, 1000)},

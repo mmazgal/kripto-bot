@@ -23,6 +23,7 @@ import backtest
 import events
 import features as F
 import futures
+import kahin
 import learn
 import market
 import paper
@@ -49,6 +50,8 @@ SCAN_TIME = dtime(9, 5, tzinfo=F.TR)
 ALERTCARD_TIME = dtime(9, 10, tzinfo=F.TR)   # dünün alarm karnesi
 PAPER_TIME = dtime(9, 15, tzinfo=F.TR)
 TUNE_TIME = dtime(9, 20, tzinfo=F.TR)        # pazartesi: haftalık eşik ayarı
+KAHIN_TIME = dtime(9, 30, tzinfo=F.TR)       # Kâhin: günün soruları
+KAHIN_WEEK_TIME = dtime(10, 0, tzinfo=F.TR)  # Kâhin: pazartesi haftalık sıralama
 DAILY_DEADLINE = (12, 0)   # sunucu uyuyup/yeniden başlayıp saati kaçırırsa bu saate kadar telafi edilir
 NOT_EDITED = ~filters.UpdateType.EDITED  # mesaj düzenlenince komut tekrar çalışmasın
 ITEM_RE = re.compile(r"^(BIST:)?[A-Z0-9]{1,15}$")
@@ -73,6 +76,8 @@ HELP = (
     "/hedef btc 60000 — fiyat hedefi · /hedef — liste · /hedef sil 3\n"
     "/alarmkarne — alarmlar işe yarıyor mu (bot her hafta eşikleri kendisi ayarlar; alarmlara 👍/👎 ver)\n"
     "/alarmkarne dun · /alarmkarne gecmis (son 14 günü oynatıp hemen ayarla) · /alarmkarne ayarla\n\n"
+    "<b>🔮 Kâhin — tahmin ligi</b>\n"
+    "/kahin — günün tahmin soruları · /kahin tablo — sıralama · /kahin karne · /kahin yardim\n\n"
     "<b>💼 Portföy & Raporlar</b>\n"
     "/portfoy — kâr/zarar · /portfoy ekle btc 0.05 62000 · /portfoy ekle thyao hisse 100 300\n"
     "/sanal — botun kendi sinyalleriyle yönettiği sanal portföy\n"
@@ -88,7 +93,7 @@ MENU = [
     ("kisa", "Kısa vade analizi (ör. /kisa btc)"), ("firsat", "Günün fırsatları taraması"),
     ("piyasa", "Piyasa havası"), ("takvim", "Ekonomik takvim"), ("karsilastir", "Karşılaştır (ör. btc eth sol)"),
     ("takip", "Takip listesi"), ("hedef", "Fiyat hedefleri"), ("alarm", "Alarm ayarları"),
-    ("alarmkarne", "Alarmlar işe yarıyor mu"),
+    ("alarmkarne", "Alarmlar işe yarıyor mu"), ("kahin", "Kâhin tahmin ligi"),
     ("portfoy", "Portföyüm"), ("sanal", "Botun sanal portföyü"), ("backtest", "Geçmiş isabet testi"),
     ("karne", "Tahmin karnesi"), ("ozet", "Sabah özeti"), ("bilgi", "Coin bilgi kartı"), ("start", "Yardım"),
 ]
@@ -412,11 +417,14 @@ async def sanal(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Analiz mesajı altındaki butonlar."""
     q = update.callback_query
+    parts = (q.data or "").split("|")
+    kind, item = parts[0], parts[1] if len(parts) > 1 else ""
+    if kind == "k":  # Kâhin tahmini: k|<soru no>|<olasılık %> — arkadaşlar da oynayabilsin (izin listesi dışı)
+        await kahin_vote(update, q, parts)
+        return
     if not allowed(update):
         await q.answer()
         return
-    parts = (q.data or "").split("|")
-    kind, item = parts[0], parts[1] if len(parts) > 1 else ""
     if kind == "v":  # alarm oyu: v|<kayıt no>|<oy> (vote_keyboard)
         chat = update.effective_chat.id
         note = "Oyun kaydedildi, teşekkürler 🙏"
@@ -864,6 +872,155 @@ async def tune_job(context: ContextTypes.DEFAULT_TYPE):
         await send_html(context.bot, chat, text)
 
 
+# ---------------- Kâhin (tahmin ligi) ----------------
+# Kâhin arkadaşlarla oynansın diye ALLOWED_CHAT_IDS dışındakilere de açıktır (diğer komutlar kısıtlı kalır).
+KAHIN_ADMINS = {int(x) for x in os.environ.get("KAHIN_ADMIN_IDS", "").replace(" ", "").split(",") if x}
+
+
+def kahin_admin(update: Update) -> bool:
+    uid = update.effective_user.id if update.effective_user else None
+    return uid is not None and (uid in KAHIN_ADMINS or uid in ALLOWED)
+
+
+def kahin_keyboard(qid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"%{p}", callback_data=f"k|{qid}|{p}") for p in kahin.PROBS]])
+
+
+def _player_name(update: Update) -> str:
+    u = update.effective_user
+    return (u.first_name or u.username or str(u.id)) if u else "?"
+
+
+async def kahin_vote(update: Update, q, parts):
+    try:
+        qid, prob = int(parts[1]), int(parts[2])
+        if prob not in kahin.PROBS:
+            raise ValueError
+    except (IndexError, ValueError):
+        await q.answer("Geçersiz istek")
+        return
+    uid, chat = update.effective_user.id, update.effective_chat.id
+    try:
+        await run(kahin.ensure_player, uid, _player_name(update), chat)
+        err = await run(kahin.predict, qid, uid, chat, prob / 100)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Kâhin tahmini kaydedilemedi: %s", ex)
+        await q.answer("Kaydedilemedi (veritabanı). supabase_migration_5.sql çalıştırıldı mı?", show_alert=True)
+        return
+    if err:
+        await q.answer(err, show_alert=True)
+        return
+    await q.answer(f"Tahminin: %{prob} EVET ✅ (kapanana kadar değiştirebilirsin)")
+    try:  # mesajdaki topluluk ortalamasını tazele
+        qq = await run(kahin.get_question, qid)
+        await q.edit_message_text(await run(kahin.question_text, qq), parse_mode="HTML",
+                                  reply_markup=kahin_keyboard(qid))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def send_kahin_question(bot, chat: int, qrow: dict):
+    await send_html(bot, chat, await run(kahin.question_text, qrow), kahin_keyboard(qrow["id"]))
+
+
+async def kahin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = [a for a in (context.args or [])]
+    arg = args[0].lower() if args else ""
+    uid, chat = update.effective_user.id, update.effective_chat.id
+    try:
+        await run(kahin.ensure_player, uid, _player_name(update), chat)
+    except Exception as ex:  # noqa: BLE001
+        await reply(update, "⚠️ Kâhin tabloları okunamadı. Supabase SQL Editor'de supabase_migration_5.sql "
+                            f"çalıştırılmalı.\n({str(ex)[:150]})", html_mode=False)
+        return
+    if arg in ("tablo", "sira", "sıra", "lig"):
+        days = None if len(args) > 1 and args[1].lower() in ("tum", "tüm", "hepsi") else 7
+        await reply(update, await run(kahin.leaderboard_text, days))
+    elif arg == "karne":
+        await reply(update, await run(kahin.scorecard_text, uid))
+    elif arg == "ad" and len(args) > 1:
+        await run(kahin.set_name, uid, " ".join(args[1:]))
+        await reply(update, f"Görünen adın: {' '.join(args[1:])[:40]}", html_mode=False)
+    elif arg == "bildirim" and len(args) > 1:
+        on = args[1].lower() not in ("kapat", "off")
+        await run(kahin.set_notify, uid, on)
+        await reply(update, "🔔 Günlük sorular gelecek." if on else "🔕 Günlük sorular gelmeyecek; /kahin ile bakabilirsin.",
+                    html_mode=False)
+    elif arg in ("yardim", "yardım", "nasil", "nasıl"):
+        await reply(update, kahin.HELP)
+    elif arg == "soru" and kahin_admin(update):
+        # /kahin soru 03.12.2026 10:00 | Kasım aylık enflasyonu %2'nin üstünde mi?
+        raw = " ".join(args[1:])
+        try:
+            when, text = [x.strip() for x in raw.split("|", 1)]
+            deadline = datetime.strptime(when, "%d.%m.%Y %H:%M").replace(tzinfo=F.TR)
+            assert text and deadline > datetime.now(F.TR)
+        except Exception:  # noqa: BLE001
+            await reply(update, "Kullanım: /kahin soru 03.12.2026 10:00 | Soru metni?\n(tarih = tahminlerin "
+                                "kapanacağı an, gelecekte olmalı; sonucu sen girersin: /kahin sonuc <no> evet|hayir|iptal)",
+                        html_mode=False)
+            return
+        row = await run(kahin.create_manual, text, deadline, uid)
+        for c in sorted(set(await run(kahin.notify_chats)) | {chat}):
+            await send_kahin_question(context.bot, c, row)
+    elif arg == "sonuc" and kahin_admin(update):
+        try:
+            res = await run(kahin.resolve_manual, int(args[1]), args[2].lower())
+        except (IndexError, ValueError):
+            await reply(update, "Kullanım: /kahin sonuc <no> evet|hayir|iptal", html_mode=False)
+            return
+        if isinstance(res, str):
+            await reply(update, res, html_mode=False)
+            return
+        for c, text in res:
+            await send_html(context.bot, c, text)
+        await reply(update, f"Sonuç işlendi, {len(res)} sohbete bildirildi.", html_mode=False)
+    elif arg == "olustur" and kahin_admin(update):
+        rows = await run(kahin.create_daily)
+        await reply(update, f"{len(rows)} yeni soru açıldı." if rows else "Bugünün soruları zaten açık.", html_mode=False)
+        for row in rows:
+            await send_kahin_question(context.bot, chat, row)
+    else:
+        qs = await run(kahin.open_questions)
+        if not qs:
+            await reply(update, "🔮 Şu an açık Kâhin sorusu yok. Yeni sorular her gün 09:30'da açılır "
+                                "(tahminler 12:00'de, BIST sorusu 10:00'da kapanır).\n\n"
+                                "/kahin tablo — sıralama · /kahin karne — karnen · /kahin yardim — kurallar",
+                        html_mode=False)
+            return
+        for row in qs:
+            await send_kahin_question(context.bot, chat, row)
+        await reply(update, "Kurallar ve puanlama: /kahin yardim · sıralama: /kahin tablo", html_mode=False)
+
+
+async def kahin_job(context: ContextTypes.DEFAULT_TYPE):
+    """5 dakikada bir: tahmin pencerelerini kapat, zamanı gelen soruları sonuçlandır, sonuçları gönder."""
+    try:
+        for chat, text in await run(kahin.tick):
+            await send_html(context.bot, chat, text)
+    except Exception as ex:  # noqa: BLE001
+        log.warning("Kâhin işi hatası: %s", ex)
+
+
+async def kahin_daily_job(context: ContextTypes.DEFAULT_TYPE):
+    """Her gün 09:30: günün sorularını aç, bildirimi açık oyunculara gönder."""
+    rows = await run(kahin.create_daily)
+    if not rows:
+        return
+    for chat in await run(kahin.notify_chats):
+        for row in rows:
+            await send_kahin_question(context.bot, chat, row)
+
+
+async def kahin_week_job(context: ContextTypes.DEFAULT_TYPE):
+    """Pazartesi 10:00: haftalık sıralama."""
+    if datetime.now(F.TR).weekday() != 0:
+        return
+    text = await run(kahin.leaderboard_text, 7)
+    for chat in await run(kahin.notify_chats):
+        await send_html(context.bot, chat, text)
+
+
 async def alarmkarne(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not allowed(update):
         return
@@ -1005,7 +1162,8 @@ async def daily_dispatch(context: ContextTypes.DEFAULT_TYPE):
     today = now.date().isoformat()
     for name, t, fn in (("summary", SUMMARY_TIME, summary_job), ("scan", SCAN_TIME, scan_job),
                         ("alertcard", ALERTCARD_TIME, alertcard_job), ("paper", PAPER_TIME, paper_job),
-                        ("tune", TUNE_TIME, tune_job)):
+                        ("tune", TUNE_TIME, tune_job), ("kahin", KAHIN_TIME, kahin_daily_job),
+                        ("kahinweek", KAHIN_WEEK_TIME, kahin_week_job)):
         if _daily_done.get(name) == today:
             continue
         if not ((t.hour, t.minute) <= (now.hour, now.minute) < DAILY_DEADLINE):
@@ -1066,6 +1224,7 @@ def build_app() -> Application:
         "hedef": hedef, ("portfoy", "portfolio"): portfoy, "ozet": ozet, "karne": karne,
         "kisa": kisa, ("firsat", "firsatlar", "tara"): firsat, "takvim": takvim, "backtest": backtest_cmd,
         "sanal": sanal, ("yz", "ai"): yz, ("alarmkarne", "ogrenme"): alarmkarne,
+        ("kahin", "tahmin"): kahin_cmd,
     }
     app.add_handler(TypeHandler(Update, register_chat), group=-1)
     for names, fn in handlers.items():
@@ -1080,6 +1239,7 @@ def build_app() -> Application:
     jq.run_repeating(calendar_job, interval=600, first=90, name="calendar")
     jq.run_repeating(kap_job, interval=1200, first=150, name="kap")
     jq.run_repeating(daily_dispatch, interval=60, first=20, name="daily")
+    jq.run_repeating(kahin_job, interval=300, first=60, name="kahin")
     return app
 
 

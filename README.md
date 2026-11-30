@@ -27,6 +27,7 @@ Tamamen ücretsiz servislerle çalışır: Render (sunucu), Supabase (veritaban�
 | ☀️ | **Sabah özeti** | Her gün 09:00'da piyasa havası + takip listesinin durumu |
 | 💼 | **Portföy** | Kâr/zarar takibi; kripto ($) + BIST (₺) ve TL cinsinden genel toplam |
 | 📒 | **Tahmin karnesi** | Bot her tahminini kaydeder, süresi dolunca doğruluğunu ölçer |
+| 🔮 | **Kâhin — tahmin ligi** | Her gün sonucu gerçeğin belirlediği sorular; arkadaşlarla olasılık tahmini, otomatik sonuç, Brier puanı, sıralama, kalibrasyon karnesi; analiz botu da oyuncu |
 | 🧠 | **Kendini ayarlayan alarmlar** | Her alarm ve eşiğe yaklaşan olay kaydedilir, sonucu ölçülür, alarmlara 👍/👎 verilir, 👎'de sebep seçilir (geç kaldı / ters gitti / küçük kaldı / ilgilendirmiyor); her sabah alarm karnesi, her pazartesi eşikler otomatik ayarlanır |
 | 🧪 | **Geriye dönük test** | Puanlama sistemi geçmiş 2-5 yılda ne kadar isabetliydi; strateji vs al-ve-tut |
 | 🔎 | **Günün fırsatları** | Her sabah 09:05'te ilk 100 coin + BIST 100 taranır, öne çıkan sinyaller listelenir |
@@ -288,6 +289,40 @@ Süresi dolan tahmin saatlik olarak gerçek fiyatla karşılaştırılır:
 - **Yön doğruluğu:** yükseliş/düşüş beklentisi tuttu mu (nötr tahminde fiyat aralıkta kaldı mı)
 - **Aralık isabeti:** gerçekleşen fiyat tahmin edilen aralığın içinde mi
 
+### 🔮 Kâhin — tahmin ligi (`kahin.py`, prototip)
+Sosbos'un "itibar satın alınmaz, hak edilir" fikriyle bu botun "gerçeklikle ölç" motorunun birleşimi: **itibarın tek
+kaynağı gerçek sonuç** olan bir tahmin ligi. Amaç: arkadaş grubuyla 4 hafta oynayıp insanların her gün geri gelip
+gelmediğini (haftalık geri dönüş, kişi başı tahmin, kendiliğinden davet) ölçmek; tutarsa Sosbos bu çekirdekle kurulur.
+
+- **Sorular (her gün 09:30):** iki kripto sorusu (BTC + gün gün dönen bir altcoin: "<kapanış anı> ile 24 saat sonrası
+  arasında yükselecek mi?") ve hafta içi BIST 100 ("bugünkü kapanış bir öncekinin üstünde mi?"). Yönetici elle soru
+  açabilir (ör. "Kasım aylık enflasyonu %2'yi aşar mı?") ve sonucunu girer.
+- **Adillik:** kripto sorularında tahminler 12:00'de kapanır ve **kıyas fiyatı o anda** (1 dk mumun açılışı) alınır;
+  BIST sorusu seans açılışında (10:00) kapanır. Kimse sonucu görerek tahmin yapamaz. Geç açılan günlerde (sunucu
+  uyandı / elle) kripto penceresi en az ~2 saat olur, BIST sorusu o gün açılmaz.
+- **Tahmin:** butonlarla EVET olasılığı %10 / %30 / %50 / %70 / %90; kapanana kadar değiştirilebilir.
+- **Puan (Brier):** `100 × (0.25 − (olasılık − sonuç)²) / 0.25` → %50 = 0 (yazı-tura), %90 + doğru = +96,
+  %90 + yanlış = −224, %70 + doğru = +64. Dürüst bir puanlama: en yüksek beklenen puan gerçekten inanılan olasılığı
+  söyleyerek alınır, körlemesine %90 basmak cezalandırılır.
+- **🤖 Analiz Botu da oyuncu:** olasılığı kısa vade analiz skorundan (−1…+1 → %15…%85). "Botu yenebilir misin?"
+- **Sonuç:** otomatik (5 dakikada bir kontrol; kripto 1 dk mumdan, BIST günlük kapanıştan); veri 6 saat gelmezse
+  soru iptal (puansız). Her sohbete tek sonuç mesajı: oyuncuların puanı, bot, topluluk ortalaması.
+- **Sıralama ve karne:** haftalık / tüm zamanlar (toplam, tahmin sayısı, tahmin başı ortalama), kişisel karne
+  (Brier skoru, botla kıyas, **kalibrasyon**: "%70 dediğinde gerçekte kaçı oldu"). Pazartesi 10:00 haftalık sıralama.
+- **Erişim:** arkadaşlarla oynansın diye `/kahin` ve tahmin butonları `ALLOWED_CHAT_IDS` dışındakilere de açıktır;
+  diğer komutlar (analiz, alarm, portföy…) kısıtlı kalır. Yönetici: `ALLOWED_CHAT_IDS` içindeki kullanıcı ya da
+  `KAHIN_ADMIN_IDS` ortam değişkeni.
+- **Hukuki çizgi:** gerçek para / kripto / ödül yok (bahis sayılmaz), sinyal satılmaz; oyun ve yatırım tavsiyesi değildir.
+
+| Komut | Ne yapar |
+|---|---|
+| `/kahin` | Açık sorular (butonlarla tahmin) |
+| `/kahin tablo` · `/kahin tablo tum` | Haftalık / tüm zamanlar sıralaması |
+| `/kahin karne` · `/kahin yardim` | Kişisel karne · kurallar ve puanlama |
+| `/kahin ad Takma Ad` · `/kahin bildirim kapat\|ac` | Görünen ad · günlük soruları alma/al |
+| `/kahin soru 03.12.2026 10:00 \| Soru?` | (yönetici) Elle soru; tarih = tahminlerin kapanışı |
+| `/kahin sonuc 12 evet\|hayir\|iptal` · `/kahin olustur` | (yönetici) Elle sonuç · günün sorularını hemen aç |
+
 ---
 
 ## 🔌 Veri kaynakları (hepsi ücretsiz, API anahtarı gerektirmez)
@@ -328,7 +363,8 @@ Süresi dolan tahmin saatlik olarak gerçek fiyatla karşılaştırılır:
 | `translate.py` | Ücretsiz İngilizce → Türkçe çeviri |
 | `store.py` | Veri katmanı: Supabase REST (yoksa yerel `store.json`) |
 | `supabase_schema.sql` | Veritabanı tabloları (temel) |
-| `supabase_migration_2.sql` · `_3` · `_4` | KAP/takvim/sanal portföy · alarm öğrenme tabloları · dönüş alarmı sütunları (sırayla çalıştırılır, tekrar çalıştırılabilir) |
+| `supabase_migration_2.sql` · `_3` · `_4` · `_5` | KAP/takvim/sanal portföy · alarm öğrenme tabloları · dönüş alarmı sütunları · Kâhin tabloları (sırayla çalıştırılır, tekrar çalıştırılabilir) |
+| `kahin.py` | Kâhin tahmin ligi: günlük sorular, tahmin, otomatik sonuç, Brier puanı, sıralama, karne |
 | `render.yaml` | Render kurulum tanımı (ücretsiz plan, Frankfurt) |
 
 ---
@@ -339,9 +375,10 @@ Süresi dolan tahmin saatlik olarak gerçek fiyatla karşılaştırılır:
 Telegram'da **@BotFather** → `/newbot` → bot adı ve kullanıcı adı → **token**'ı alın.
 
 ### 2. Supabase (veritabanı)
-1. **SQL Editor**'e sırayla `supabase_schema.sql`, `supabase_migration_2.sql`, `supabase_migration_3.sql` ve
-   `supabase_migration_4.sql` içeriğini yapıştırıp **Run** deyin. (Hepsi tekrar çalıştırılabilir. 4. dosya çalıştırılmasa da
-   bot çalışır; yalnız dönüş alarmının ölçümleri kaydedilmez ve eşiği ayarlanamaz.)
+1. **SQL Editor**'e sırayla `supabase_schema.sql`, `supabase_migration_2.sql`, `supabase_migration_3.sql`,
+   `supabase_migration_4.sql` ve `supabase_migration_5.sql` içeriğini yapıştırıp **Run** deyin. (Hepsi tekrar
+   çalıştırılabilir. 4. dosya çalıştırılmasa da bot çalışır; yalnız dönüş alarmının ölçümleri kaydedilmez. 5. dosya
+   Kâhin için gereklidir.)
 2. **Project Settings → API** sayfasından *Project URL* ve **service_role** anahtarını alın.
 
 ### 3. Render (sunucu)
@@ -355,6 +392,7 @@ Telegram'da **@BotFather** → `/newbot` → bot adı ve kullanıcı adı → **
 | `SUPABASE_KEY` | Supabase **service_role** anahtarı (gizli tutun) |
 | `ALLOWED_CHAT_IDS` | *(önerilir)* Sadece sizin chat ID'niz; boşsa bot herkese açık |
 | `GEMINI_API_KEY` | *(isteğe bağlı)* aistudio.google.com → **Get API key** (ücretsiz, faturalandırmayı açmayın). Varsa analizlerde yapay zekâ yorumu çıkar |
+| `KAHIN_ADMIN_IDS` | *(isteğe bağlı)* Kâhin'de elle soru açıp sonuç girebilecek Telegram kullanıcı no'ları (virgülle). `ALLOWED_CHAT_IDS` içindekiler zaten yöneticidir |
 | `GEMINI_MODEL` | *(isteğe bağlı)* Varsayılan sıra: `gemini-flash-latest` → `gemini-3.8-flash` → `gemini-flash-lite-latest` (biri yoğun/kapalıysa sıradaki denenir) |
 | `ALERT_CHAT_IDS` | *(eski ayar)* Varsa ilk açılışta veritabanına taşınır |
 
