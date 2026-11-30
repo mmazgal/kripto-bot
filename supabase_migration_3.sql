@@ -5,7 +5,7 @@ create table if not exists alert_events (
   id           bigserial primary key,
   at           timestamptz not null default now(),
   item         text    not null,           -- 'BTC' veya 'BIST:THYAO'
-  kind         text    not null,           -- drop | pump | volume | day_drop | day_pump | funding | sar | rsi30 ... | candidate
+  kind         text    not null,           -- drop | pump | volume | trend_up/down | rev_up/down | day_drop | day_pump | funding | sar | rsi30 ... | candidate
   sent         boolean not null default false,  -- alarm gönderildi mi (candidate = eşiğe yaklaşan, gönderilmeyen)
   cfg_version  int     not null default 0, -- o an geçerli eşik ayarı sürümü
   price        numeric not null,

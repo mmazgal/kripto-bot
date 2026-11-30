@@ -1,14 +1,14 @@
 """Alarm öğrenme döngüsü: kaydet → sonucu ölç → puanla → eşikleri ayarla → tekrar ölç.
 
-1. Kayıt: gönderilen her alarm ve eşiğin yarısına yaklaşan her "aday" olay alert_events tablosuna yazılır.
-   Sadece gönderilenleri tutsaydık kaçırdıklarımızı ve eşiği değiştirmenin etkisini göremezdik.
-2. Ölçüm: olaydan 4 ve 24 saat sonra fiyatın gittiği yer, arada gördüğü en yüksek/en düşük seviye.
-   Hareketler o varlığın "tipik" 4 saatlik / günlük hareketine bölünerek ölçülür (BTC ile PEPE kıyaslanabilsin).
-3. Puanlama: "işe yaradı"nın birkaç tanımı aynı anda ölçülür (DEFINITIONS). Kullanıcının 👍/👎 oylarıyla en çok
-   örtüşen tanım hedef seçilir; yeterli oy yoksa "sert" tanımı kullanılır.
-4. Ayar (haftalık): son 14 günün kayıtları üzerinde eşik kombinasyonları simüle edilir, F0.5 skoru
-   (isabeti, yakalama oranından daha önemli sayar) en yüksek olan seçilir. Bir turda her eşik en fazla %25
-   değişir; bu sınır önceki ayara dönmeyi de mümkün kılar (kötü çıkan değişiklik sonraki hafta geri alınır).
+1. Kayıt: gönderilen her alarm ve eşiğe yaklaşan her "aday" olay alert_events tablosuna yazılır (kapalı alarm
+   türleri de böylece "gölgede" ölçülür). Geçmiş 14 gün aynı kodla yeniden oynatılabilir (backfill).
+2. Ölçüm: olaydan 1/4/24 saat sonra fiyatın gittiği yer, arada gördüğü en yüksek/en düşük seviye.
+   Hareketler o varlığın "tipik" 4 saatlik / günlük hareketine bölünür (BTC ile PEPE kıyaslanabilsin).
+3. Puanlama: her alarm türü kendi amacıyla ölçülür (TYPE_DEF; türde 8 oy birikince oylarla en çok örtüşen
+   tanım) ve rastgele anlardaki oranla kıyaslanır (baseline).
+4. Ayar (haftalık): türler rastgeleye göre performansla açılır/kapanır; açık türlerin eşikleri simüle edilip
+   F0.5 skoru en iyi olan seçilir (bir turda en fazla %25 değişim, coin başına günde en fazla 1 alarm).
+   👎 sebepleri eşiğin yönünü belirler, "ilgilendirmiyor" o alarmı 30 gün susturur.
 """
 import data  # noqa: F401  (SSL ayarları)
 
@@ -70,7 +70,6 @@ DEFINITIONS = {
     "donus": ("4 saatte ters yöne dönüş (dip/tepe)",
               lambda r, d: None if r.get("ret4h") is None or not d else -d * r["ret4h"] >= r["typ4"]),
 }
-DEFAULT_DEF = "sert"
 
 _last_cand: dict[str, float] = {}
 _db_off_until = 0.0
@@ -656,15 +655,6 @@ def type_definitions(events_by_id: dict, votes: list[dict]) -> dict[str, tuple[s
     return out
 
 
-def choose_definition(events_by_id: dict, votes: list[dict]) -> tuple[str, str]:
-    """(Geriye uyumluluk) tüm oylara göre tek tanım."""
-    agr = definition_agreement(events_by_id, votes)
-    best = max(agr, key=lambda k: (agr[k][0], agr[k][1]))
-    if agr[best][1] >= MIN_VOTES:
-        return best, f"oylarınla %{agr[best][0] * 100:.0f} örtüşüyor ({agr[best][1]} oy)"
-    return DEFAULT_DEF, f"henüz yeterli oy yok ({len(votes)}/{MIN_VOTES}), varsayılan tanım"
-
-
 # ---------------- 4. Simülasyon ve ayar ----------------
 def _sign(x):
     return np.sign(np.nan_to_num(x)).astype(int)
@@ -767,12 +757,8 @@ class Sim:
                 "caught": caught, "per_item_day": fired / self.n_days / self.n_items, "per_type": per}
 
 
-def simulate(rows: list[dict], params: dict, definition: str = DEFAULT_DEF) -> dict:
-    return Sim(rows, {t: definition for t in TYPES}).run(params)
-
-
-def _prepare(rows: list[dict], definition: str | None = None) -> list[dict]:
-    """Ölçülmüş (en az 4 saatlik sonucu olan) olaylar. definition verilirse '_lab' de eklenir (raporlar için)."""
+def _prepare(rows: list[dict]) -> list[dict]:
+    """Simülasyona girecek olaylar: ölçüm sütunları olan ve en az 4 saatlik sonucu ölçülmüş olanlar."""
     out = []
     for r in rows:
         if r.get("kind") not in TUNED_KINDS or r.get("z15") is None or r.get("ret4h") is None:
@@ -782,11 +768,6 @@ def _prepare(rows: list[dict], definition: str | None = None) -> list[dict]:
             continue
         at = _parse(r["at"])
         x.update({"_ts": at.timestamp(), "_day": at.astimezone(TR).date()})
-        if definition:
-            lab = label(r, definition)
-            if lab is None:
-                continue
-            x["_lab"] = bool(lab)
         out.append(x)
     out.sort(key=lambda x: x["_ts"])
     return out

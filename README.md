@@ -276,7 +276,8 @@ Süresi dolan tahmin saatlik olarak gerçek fiyatla karşılaştırılır:
 | `ai.py` | Gemini yapay zekâ yorumu (`python ai.py eth` ile terminalden test; 30 dk önbellek) |
 | `translate.py` | Ücretsiz İngilizce → Türkçe çeviri |
 | `store.py` | Veri katmanı: Supabase REST (yoksa yerel `store.json`) |
-| `supabase_schema.sql` | Veritabanı tabloları |
+| `supabase_schema.sql` | Veritabanı tabloları (temel) |
+| `supabase_migration_2.sql` · `_3` · `_4` | KAP/takvim/sanal portföy · alarm öğrenme tabloları · dönüş alarmı sütunları (sırayla çalıştırılır, tekrar çalıştırılabilir) |
 | `render.yaml` | Render kurulum tanımı (ücretsiz plan, Frankfurt) |
 
 ---
